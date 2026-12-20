@@ -32,7 +32,44 @@ void check(int status) {
     if (status)
         throw std::runtime_error("HIP error " + std::to_string(status));
 }
+static constexpr int kInitialVramKvCap = 16384;
 constexpr int D = 2048, H = 4 * D, V = 248320;
+struct MappedAlloc {
+    void *host = nullptr, *dev = nullptr;
+    void alloc(size_t size) {
+        void *h = nullptr, *d = nullptr;
+        check(hipHostMalloc(&h, size, hipHostMallocMapped));
+        try {
+            check(hipHostGetDevicePointer(&d, h, 0));
+        } catch (...) {
+            (void)hipHostFree(h);
+            throw;
+        }
+        host = h;
+        dev = d;
+    }
+    ~MappedAlloc() {
+        if (host)
+            (void)hipHostFree(host);
+    }
+    void *take_host() {
+        void *h = host;
+        host = nullptr;
+        return h;
+    }
+    MappedAlloc() = default;
+    MappedAlloc(const MappedAlloc &) = delete;
+    MappedAlloc &operator=(const MappedAlloc &) = delete;
+};
+void release_buffer(void *dev, void *host, bool pinned) {
+    if (!dev)
+        return;
+    if (pinned) {
+        if (host)
+            (void)hipHostFree(host);
+    } else
+        (void)hipFree(dev);
+}
 constexpr size_t bytes(int r, int c) {
     return a2::a2_matrix_bytes(r, c, a2::kA28lTileBytes);
 }
@@ -114,8 +151,10 @@ struct Layer {
     A2Experts moe{};
     uint8_t *in, *out;
     A2KV *cache = nullptr;
+    void *cache_host = nullptr;
     float *qn = nullptr, *kn = nullptr;
     A2Index index{};
+    void *pool_host = nullptr, *scores_host = nullptr;
 };
 // The draft head shares the trunk embedding and LM head. Its blk.40 weights,
 // 4-bit packed routed experts, KV/index caches and K=3 scratch are
@@ -128,15 +167,20 @@ struct Mtp {
     Gpu *gpu = nullptr;
     NavisaltMtpWeights weights{};
     int base = 0;
+    int max_seq_ = 0;
     float eps = 0;
     float *hidden, *mixed, *norm_h, *norm_e, *emb, *p, *attention, *value, *low, *gate;
-    float *inject, *route_scores, *inter, *out_tmp, *raw_keys, *query, *scores, *expert_w;
+    float *inject, *route_scores, *inter, *out_tmp, *raw_keys, *query, *scores = nullptr, *expert_w;
     uint8_t *row;
     int *selected, *expert_ids;
-    NavisaltMtpKV *kv;
-    uint16_t *pooled;
+    NavisaltMtpKV *kv = nullptr;
+    uint16_t *pooled = nullptr;
     NavisaltMtpResult *result;
-    explicit Mtp(const Qwen4WeightManifest &model, Gpu &g, int max_seq) : gpu(&g), eps(model.rms_eps) {
+    int kv_cap = 0;
+    bool kv_pinned = false;
+    void *kv_host = nullptr, *pooled_host = nullptr, *scores_host = nullptr;
+    explicit Mtp(const Qwen4WeightManifest &model, Gpu &g, int max_seq)
+        : gpu(&g), max_seq_(max_seq), eps(model.rms_eps) {
         auto get = [&](std::string name, size_t elements, unsigned type = 8) {
             name = "blk.40." + name + ".weight";
             for (auto &tensor : model.gguf.tensors())
@@ -219,14 +263,75 @@ struct Mtp {
         expert_w = gpu->alloc<float>(9);
         row = gpu->alloc<uint8_t>(D / 32 * 34);
         raw_keys = gpu->alloc<float>(8 * 128);
-        int blocks = (max_seq + 3) / 4;
-        pooled = gpu->alloc<uint16_t>(size_t(blocks) * 128);
         query = gpu->alloc<float>(512);
-        scores = gpu->alloc<float>(blocks);
         selected = gpu->alloc<int>(512);
-        kv = gpu->alloc<NavisaltMtpKV>(max_seq);
         expert_ids = gpu->alloc<int>(8);
         result = gpu->alloc<NavisaltMtpResult>(1);
+        kv_cap = std::min(max_seq, kInitialVramKvCap);
+        int blocks = (kv_cap + 3) / 4;
+        void *pooled_dev = nullptr, *scores_dev = nullptr, *kv_dev = nullptr;
+        check(hipMalloc(&pooled_dev, size_t(blocks) * 128 * sizeof(uint16_t)));
+        try {
+            check(hipMalloc(&scores_dev, size_t(blocks) * sizeof(float)));
+            try {
+                check(hipMalloc(&kv_dev, size_t(kv_cap) * sizeof(NavisaltMtpKV)));
+            } catch (...) {
+                (void)hipFree(scores_dev);
+                throw;
+            }
+        } catch (...) {
+            (void)hipFree(pooled_dev);
+            throw;
+        }
+        pooled = static_cast<uint16_t *>(pooled_dev);
+        scores = static_cast<float *>(scores_dev);
+        kv = static_cast<NavisaltMtpKV *>(kv_dev);
+    }
+    ~Mtp() {
+        if (gpu && gpu->stream)
+            (void)hipStreamSynchronize(gpu->stream);
+        release_buffer(kv, kv_host, kv_pinned);
+        release_buffer(pooled, pooled_host, kv_pinned);
+        release_buffer(scores, scores_host, kv_pinned);
+    }
+    void ensure_kv_capacity(int needed_local, int keep_len = 0) {
+        if (needed_local <= kv_cap)
+            return;
+        int target = std::min(max_seq_, needed_local);
+        int new_cap = std::min(max_seq_, ((std::max(target, kv_cap * 2) + 3) / 4) * 4);
+        if (new_cap < target)
+            new_cap = target;
+        if (new_cap <= kv_cap)
+            return;
+        int new_blocks = (new_cap + 3) / 4;
+        int old_blocks = (kv_cap + 3) / 4;
+        MappedAlloc new_kv, new_pooled, new_scores;
+        new_kv.alloc(size_t(new_cap) * sizeof(NavisaltMtpKV));
+        new_pooled.alloc(size_t(new_blocks) * 128 * sizeof(uint16_t));
+        new_scores.alloc(size_t(new_blocks) * sizeof(float));
+        if (keep_len > 0) {
+            int kept = std::min(keep_len, kv_cap);
+            if (kept > 0)
+                check(hipMemcpyAsync(new_kv.dev, kv, size_t(kept) * sizeof(NavisaltMtpKV), hipMemcpyDefault,
+                                     gpu->stream));
+            int kept_blocks = std::min((keep_len + 3) / 4, old_blocks);
+            if (kept_blocks > 0)
+                check(hipMemcpyAsync(new_pooled.dev, pooled,
+                                     size_t(kept_blocks) * 128 * sizeof(uint16_t), hipMemcpyDefault,
+                                     gpu->stream));
+        }
+        check(hipStreamSynchronize(gpu->stream));
+        release_buffer(kv, kv_host, kv_pinned);
+        release_buffer(pooled, pooled_host, kv_pinned);
+        release_buffer(scores, scores_host, kv_pinned);
+        kv = static_cast<NavisaltMtpKV *>(new_kv.dev);
+        kv_host = new_kv.take_host();
+        pooled = static_cast<uint16_t *>(new_pooled.dev);
+        pooled_host = new_pooled.take_host();
+        scores = static_cast<float *>(new_scores.dev);
+        scores_host = new_scores.take_host();
+        kv_cap = new_cap;
+        kv_pinned = true;
     }
     void finish() {
         auto c = gpu->ctx;
@@ -290,8 +395,81 @@ struct Qwen4RealRuntime::Impl {
     size_t batch_floats = 0;
     bool sparse = false;
     int resident = 0;
+    int kv_cap = 0;
+    bool kv_pinned = false;
     const NavisaltQuantVTable *quant =
         static_cast<const NavisaltQuantVTable *>(navisalt_plugin_register()->vtable);
+    ~Impl() {
+        if (gpu.stream)
+            (void)hipStreamSynchronize(gpu.stream);
+        for (auto &l : layers) {
+            release_buffer(l.cache, l.cache_host, kv_pinned);
+            release_buffer(l.index.pool, l.pool_host, kv_pinned);
+            release_buffer(l.index.scores, l.scores_host, kv_pinned);
+        }
+    }
+    void ensure_kv_capacity(int needed, int keep_prefix_len = 0) {
+        require(needed >= 0 && needed <= cfg.max_seq, "KV capacity exceeds max_seq");
+        if (needed <= kv_cap)
+            return;
+        int new_cap = std::min(cfg.max_seq, ((std::max(needed, kv_cap * 2) + 3) / 4) * 4);
+        if (new_cap < needed)
+            new_cap = cfg.max_seq;
+        int new_blocks = (new_cap + 3) / 4;
+        int old_blocks = (kv_cap + 3) / 4;
+        int kept = std::min(keep_prefix_len, kv_cap);
+        int kept_blocks = std::min((keep_prefix_len + 3) / 4, old_blocks);
+        MappedAlloc new_cache[40], new_pool[40], new_scores[40];
+        for (int i = 0; i < 40; i++) {
+            if (!layers[i].cache)
+                continue;
+            new_cache[i].alloc(size_t(new_cap) * sizeof(A2KV));
+            if (cfg.max_seq > 2048) {
+                new_pool[i].alloc(size_t(new_blocks) * 128 * sizeof(uint16_t));
+                new_scores[i].alloc(size_t(B) * new_blocks * sizeof(float));
+            }
+        }
+        if (kept > 0) {
+            size_t cache_bytes = size_t(kept) * sizeof(A2KV);
+            for (int i = 0; i < 40; i++)
+                if (layers[i].cache)
+                    check(hipMemcpyAsync(new_cache[i].dev, layers[i].cache, cache_bytes, hipMemcpyDefault,
+                                         gpu.stream));
+        }
+        if (cfg.max_seq > 2048 && kept_blocks > 0) {
+            size_t pool_bytes = size_t(kept_blocks) * 128 * sizeof(uint16_t);
+            for (int i = 0; i < 40; i++)
+                if (layers[i].index.pool)
+                    check(hipMemcpyAsync(new_pool[i].dev, layers[i].index.pool, pool_bytes, hipMemcpyDefault,
+                                         gpu.stream));
+        }
+        check(hipStreamSynchronize(gpu.stream));
+        for (auto &l : layers) {
+            if (!l.cache)
+                continue;
+            release_buffer(l.cache, l.cache_host, kv_pinned);
+            if (cfg.max_seq > 2048) {
+                release_buffer(l.index.pool, l.pool_host, kv_pinned);
+                release_buffer(l.index.scores, l.scores_host, kv_pinned);
+            }
+        }
+        for (int i = 0; i < 40; i++) {
+            auto &l = layers[i];
+            if (!l.cache)
+                continue;
+            l.cache = static_cast<A2KV *>(new_cache[i].dev);
+            l.cache_host = new_cache[i].take_host();
+            if (cfg.max_seq > 2048) {
+                l.index.pool = static_cast<uint16_t *>(new_pool[i].dev);
+                l.pool_host = new_pool[i].take_host();
+                l.index.scores = static_cast<float *>(new_scores[i].dev);
+                l.scores_host = new_scores[i].take_host();
+                l.index.blocks = new_blocks;
+            }
+        }
+        kv_cap = new_cap;
+        kv_pinned = true;
+    }
     explicit Impl(const RealRunConfig &config) : cfg(config) {
         require(cfg.max_seq > 0 && cfg.threads > 0 && cfg.threads <= 256 && cfg.vram_reserve_mib >= 0 &&
                     std::isfinite(cfg.presence_penalty) && cfg.presence_penalty >= 0.0f &&
@@ -309,6 +487,7 @@ struct Qwen4RealRuntime::Impl {
                         1 &&
                     m.layers[1].is_ple,
                 "Expected one PLE at layer one");
+        kv_cap = std::min(cfg.max_seq, kInitialVramKvCap);
         check(navisalt_hip_a2_create(&gpu.ctx));
         gpu.stream = static_cast<hipStream_t>(navisalt_a2_stream(gpu.ctx));
         batch_logits = navisalt_hip_a2_batch_scratch(gpu.ctx, &batch_floats);
@@ -368,19 +547,29 @@ struct Qwen4RealRuntime::Impl {
                            nullptr,
                            nullptr};
             } else {
-                l.cache = gpu.alloc<A2KV>(cfg.max_seq);
+                void *cache_dev = nullptr;
+                check(hipMalloc(&cache_dev, size_t(kv_cap) * sizeof(A2KV)));
+                l.cache = static_cast<A2KV *>(cache_dev);
                 if (cfg.max_seq > 2048) {
                     auto project = [&](const TensorRef &w, int rows) {
                         require(w.ggml_type == 30 && w.byte_size == size_t(rows) * D * 2,
                                 "Invalid QSA indexer");
                         return gpu.alloc(rows * D, reinterpret_cast<const uint16_t *>(w.ptr));
                     };
-                    int blocks = (cfg.max_seq + 3) / 4;
-                    l.index = {project(t.idx_k_proj, 128),        project(t.idx_q_proj, 512),
-                               gpu.upload(t.idx_k_norm, 128),     gpu.upload(t.idx_q_norm, 128),
-                               gpu.alloc<uint16_t>(blocks * 128), gpu.alloc<float>(32 * 128),
-                               gpu.alloc<float>(B * 512),         gpu.alloc<float>(B * blocks),
-                               gpu.alloc<int>(B * 512),           blocks};
+                    int blocks = (kv_cap + 3) / 4;
+                    void *pool_dev = nullptr, *scores_dev = nullptr;
+                    check(hipMalloc(&pool_dev, size_t(blocks) * 128 * sizeof(uint16_t)));
+                    try {
+                        check(hipMalloc(&scores_dev, size_t(B) * blocks * sizeof(float)));
+                    } catch (...) {
+                        (void)hipFree(pool_dev);
+                        throw;
+                    }
+                    l.index = {project(t.idx_k_proj, 128),             project(t.idx_q_proj, 512),
+                               gpu.upload(t.idx_k_norm, 128),          gpu.upload(t.idx_q_norm, 128),
+                               static_cast<uint16_t *>(pool_dev),      gpu.alloc<float>(32 * 128),
+                               gpu.alloc<float>(B * 512),              static_cast<float *>(scores_dev),
+                               gpu.alloc<int>(B * 512),                blocks};
                 }
                 l.qn = gpu.upload(t.attn_q_norm, 256);
                 l.kn = gpu.upload(t.attn_k_norm, 256);
@@ -828,6 +1017,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         out->clear();
     int end = r.tokenizer.token_to_id.at("<|im_end|>"), eot = r.tokenizer.token_to_id.at("<|endoftext|>");
     r.sparse = tokens.size() + count - 1 > 2048;
+    r.ensure_kv_capacity(std::min<int>(static_cast<int>(tokens.size()) + count, r.cfg.max_seq), 0);
     check(hipMemsetAsync(r.ple.history, 0, 9 * H * sizeof(float), r.gpu.stream));
     for (int i = 0; i < 40; i++) {
         auto &l = r.layers[i];
@@ -847,8 +1037,10 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     spec::TurboMtpController controller;
     if (speculative)
         sam.seed_document(tokens.data(), tokens.size());
-    if (r.mtp)
+    if (r.mtp) {
         r.mtp->base = std::max(0, s.prefill_tokens - 64) / 4 * 4;
+        r.mtp->ensure_kv_capacity(s.prefill_tokens - r.mtp->base + count + 4);
+    }
     for (int i = 0; i < s.prefill_tokens; i += Impl::B) {
         int n = std::min(Impl::B, s.prefill_tokens - i);
         r.step(tokens.data(), i, n, false, false);
