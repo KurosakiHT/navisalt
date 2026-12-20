@@ -171,6 +171,10 @@ __global__ void prepare(const float *x, const float *inv, Group *out, uint64_t s
 __device__ unsigned spread(unsigned n) {
     return ((n & 15) * 0x204081u) & 0x01010101u;
 }
+__device__ int decode_w_8l(unsigned p, unsigned hi) {
+    unsigned codes = 2 * spread(p) + 4 * spread(p >> 4) + 8 * spread(hi);
+    return int((codes + 0x79797979u) ^ 0x80808080u);
+}
 template <bool eight> __device__ int dot(unsigned p, unsigned hi, int x, int sum) {
     unsigned codes = 2 * spread(p) + 4 * spread(p >> 4);
     if constexpr (eight)
@@ -186,7 +190,7 @@ __device__ float wave_sum(float v) {
 enum Projection { Dense, Pair, Down };
 // Each wave handles four adjacent rows. Lane p reads pair p (8 columns)
 // from all four rows, reusing the same two packed activation words.
-template <bool eight, Projection kind, bool routed = false>
+template <bool eight, Projection kind, bool routed = false, bool skip_shared = false>
 __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size_t stride = 0,
                         const int32_t *ids = nullptr, int gate_bytes = 0, A2Experts e = {}) {
     constexpr int kTileBytes = eight ? 1568 : 1056;
@@ -199,6 +203,10 @@ __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size
     if constexpr (routed && kind == Pair) {
         if (!e.fmt)
             b = eight ? b * 9 + 8 : b + b / 8;
+        else if constexpr (skip_shared)
+            b = b + b / 8;
+    } else if constexpr (routed && skip_shared) {
+        b = b + b / 8;
     }
     if constexpr (routed) {
         int id = ids[b];
@@ -262,6 +270,156 @@ __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size
         float val = wave_sum(acc[j]);
         if (!lane)
             y[rb * 16 + r + j] = val;
+    }
+}
+template <int N>
+__global__ void project_dense_batch(const uint8_t *m, const Group *a, float *y, int ng) {
+    constexpr int kTileBytes = 1568;
+    const int lane = threadIdx.x % 32, r = threadIdx.x / 32 * 4, rb = blockIdx.x;
+    const size_t rows = size_t(gridDim.x) * 16;
+    float acc[N][4] = {};
+    for (int g = 0; g < ng; g++) {
+        const uint8_t *t = m + (size_t(rb) * ng + g) * kTileBytes;
+        const auto p = t + 32 + lane * 32 + r;
+        unsigned lo = *reinterpret_cast<const unsigned *>(p);
+        unsigned mid = *reinterpret_cast<const unsigned *>(p + 16);
+        unsigned hi = *reinterpret_cast<const unsigned *>(t + 1056 + lane * 16 + r);
+        float ws[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            ws[j] = __half2float(reinterpret_cast<const __half *>(t)[r + j]);
+        int x[N], z[N];
+        float as[N];
+#pragma unroll
+        for (int k = 0; k < N; k++) {
+            const Group &ag = a[k * ng + g];
+            x[k] = ag.q[2 * lane];
+            z[k] = ag.q[2 * lane + 1];
+            as[k] = ag.scale;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int w_lo = decode_w_8l(lo, hi);
+            int w_mid = decode_w_8l(mid, hi >> 4);
+#pragma unroll
+            for (int k = 0; k < N; k++) {
+                int sum = __builtin_amdgcn_sdot4(w_lo, x[k], 0, false);
+                sum = __builtin_amdgcn_sdot4(w_mid, z[k], sum, false);
+                acc[k][j] += float(sum) * (ws[j] * as[k]);
+            }
+            lo >>= 8;
+            mid >>= 8;
+            hi >>= 8;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < N; k++) {
+        float *yk = y + size_t(k) * rows + rb * 16 + r;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float val = wave_sum(acc[k][j]);
+            if (!lane)
+                yk[j] = val;
+        }
+    }
+}
+template <Projection kind, int N>
+__global__ void project_shared_batch(const uint8_t *m, const Group *a, float *y) {
+    constexpr int kTileBytes = 1568;
+    constexpr int ng = kind == Pair ? 8 : 2;
+    constexpr size_t a_stride = kind == Pair ? 8 : 18;
+    constexpr size_t y_stride = kind == Pair ? 9 * 1024 : 9 * 2048;
+    const int lane = threadIdx.x % 32, r = threadIdx.x / 32 * 4, rb = blockIdx.x;
+    if constexpr (kind == Pair) {
+        m += size_t(blockIdx.z) * 401408;
+        y += size_t(blockIdx.z) * 512;
+    } else {
+        m += 2 * 401408;
+    }
+    float acc[N][4] = {};
+    for (int g = 0; g < ng; g++) {
+        const uint8_t *t = m + (size_t(rb) * ng + g) * kTileBytes;
+        const auto p = t + 32 + lane * 32 + r;
+        unsigned lo = *reinterpret_cast<const unsigned *>(p);
+        unsigned mid = *reinterpret_cast<const unsigned *>(p + 16);
+        unsigned hi = *reinterpret_cast<const unsigned *>(t + 1056 + lane * 16 + r);
+        float ws[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            ws[j] = __half2float(reinterpret_cast<const __half *>(t)[r + j]);
+        int x[N], z[N];
+        float as[N];
+#pragma unroll
+        for (int k = 0; k < N; k++) {
+            const Group &ag = a[size_t(k) * a_stride + g];
+            x[k] = ag.q[2 * lane];
+            z[k] = ag.q[2 * lane + 1];
+            as[k] = ag.scale;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            int w_lo = decode_w_8l(lo, hi);
+            int w_mid = decode_w_8l(mid, hi >> 4);
+#pragma unroll
+            for (int k = 0; k < N; k++) {
+                int sum = __builtin_amdgcn_sdot4(w_lo, x[k], 0, false);
+                sum = __builtin_amdgcn_sdot4(w_mid, z[k], sum, false);
+                acc[k][j] += float(sum) * (ws[j] * as[k]);
+            }
+            lo >>= 8;
+            mid >>= 8;
+            hi >>= 8;
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < N; k++) {
+        float *yk = y + size_t(k) * y_stride + rb * 16 + r;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float val = wave_sum(acc[k][j]);
+            if (!lane)
+                yk[j] = val;
+        }
+    }
+}
+void launch_dense_batch(hipStream_t s, const uint8_t *m, const Group *a, float *y, int rows, int ng, int n) {
+    if (n == 1) {
+        project<true, Dense><<<rows / 16, 128, 0, s>>>(m, a, y, ng);
+        return;
+    }
+    for (int off = 0; off < n;) {
+        int chunk = min(4, n - off);
+        const Group *ao = a + size_t(off) * ng;
+        float *yo = y + size_t(off) * rows;
+        if (chunk == 4)
+            project_dense_batch<4><<<rows / 16, 128, 0, s>>>(m, ao, yo, ng);
+        else if (chunk == 3)
+            project_dense_batch<3><<<rows / 16, 128, 0, s>>>(m, ao, yo, ng);
+        else if (chunk == 2)
+            project_dense_batch<2><<<rows / 16, 128, 0, s>>>(m, ao, yo, ng);
+        else
+            project<true, Dense><<<rows / 16, 128, 0, s>>>(m, ao, yo, ng);
+        off += chunk;
+    }
+}
+template <Projection kind>
+void launch_shared_batch(hipStream_t s, const uint8_t *shared, const Group *a, float *y, int n) {
+    constexpr dim3 grid = kind == Pair ? dim3(32, 1, 2) : dim3(128, 1);
+    constexpr size_t a_step = kind == Pair ? 8 : 18;
+    constexpr size_t y_step = kind == Pair ? 9 * 1024 : 9 * 2048;
+    for (int off = 0; off < n;) {
+        int chunk = min(4, n - off);
+        const Group *ao = a + size_t(off) * a_step;
+        float *yo = y + size_t(off) * y_step;
+        if (chunk == 4)
+            project_shared_batch<kind, 4><<<grid, 128, 0, s>>>(shared, ao, yo);
+        else if (chunk == 3)
+            project_shared_batch<kind, 3><<<grid, 128, 0, s>>>(shared, ao, yo);
+        else if (chunk == 2)
+            project_shared_batch<kind, 2><<<grid, 128, 0, s>>>(shared, ao, yo);
+        else
+            project_shared_batch<kind, 1><<<grid, 128, 0, s>>>(shared, ao, yo);
+        off += chunk;
     }
 }
 __global__ void reduce(const float *x, const float *w, float *y, int k) {
@@ -442,7 +600,7 @@ __global__ void normalize(const float *x, const float *w, float *y, float eps) {
 template <int cols, int nt, bool low = false>
 __global__ void rows_q8(const uint8_t *w, const float *x, float *y, float *inj = nullptr) {
     int r = blockIdx.x, b = blockIdx.y, i = threadIdx.x;
-    w += r * (cols / 32 * 34);
+    w += size_t(r) * (cols / 32 * 34);
     x += b * cols;
     float sum = 0;
 #pragma unroll 4
@@ -462,6 +620,57 @@ __global__ void rows_q8(const uint8_t *w, const float *x, float *y, float *inj =
                 inj[b * 4 + r - 256] = 2 * sigmoid(sum * .25f);
         } else
             y[b * gridDim.x + r] = sum;
+    }
+}
+template <int cols, int nt, bool low, int N>
+__global__ void rows_q8_batch(const uint8_t *w, const float *x, float *y, float *inj = nullptr) {
+    int r = blockIdx.x, i = threadIdx.x;
+    w += size_t(r) * (cols / 32 * 34);
+    float sum[N] = {};
+#pragma unroll 4
+    for (int j = i; j < cols; j += nt) {
+        auto p = w + (j / 32) * 34;
+        float wv = __half2float(*reinterpret_cast<const __half *>(p)) * int8_t(p[2 + j % 32]);
+#pragma unroll
+        for (int k = 0; k < N; k++)
+            sum[k] += wv * x[size_t(k) * cols + j];
+    }
+#pragma unroll
+    for (int k = 0; k < N; k++) {
+        float v = nt == 32 ? wave_sum(sum[k]) : block_reduce(sum[k]);
+        if (!i) {
+            if constexpr (low) {
+                if (r < 256)
+                    y[size_t(k) * 256 + r] = silu(v * .25f);
+                else
+                    inj[size_t(k) * 4 + r - 256] = 2 * sigmoid(v * .25f);
+            } else {
+                y[size_t(k) * gridDim.x + r] = v;
+            }
+        }
+    }
+}
+template <int cols, int nt, bool low = false>
+void launch_rows_q8(hipStream_t s, int rows, const uint8_t *w, const float *x, float *y, float *inj, int n) {
+    if (n == 1) {
+        rows_q8<cols, nt, low><<<rows, nt, 0, s>>>(w, x, y, inj);
+        return;
+    }
+    const size_t y_step = low ? 256 : size_t(rows);
+    for (int off = 0; off < n;) {
+        int chunk = min(4, n - off);
+        const float *xo = x + size_t(off) * cols;
+        float *yo = y + size_t(off) * y_step;
+        float *io = inj ? inj + size_t(off) * 4 : nullptr;
+        if (chunk == 4)
+            rows_q8_batch<cols, nt, low, 4><<<rows, nt, 0, s>>>(w, xo, yo, io);
+        else if (chunk == 3)
+            rows_q8_batch<cols, nt, low, 3><<<rows, nt, 0, s>>>(w, xo, yo, io);
+        else if (chunk == 2)
+            rows_q8_batch<cols, nt, low, 2><<<rows, nt, 0, s>>>(w, xo, yo, io);
+        else
+            rows_q8<cols, nt, low><<<rows, nt, 0, s>>>(w, xo, yo, io);
+        off += chunk;
     }
 }
 __global__ void hc_gate(const float *x, const float *g, float *y) {
@@ -531,9 +740,9 @@ int navisalt_a2_mix(Ctx *c, A2Mixer h, const float *res, float *x, float *inj, f
     auto s = c->stream;
     auto w = c->w;
     normalize<<<dim3(4, n), 256, 0, s>>>(res, h.weight, w->gu, eps);
-    rows_q8<H, 256, true><<<dim3(inj ? 260 : 256, n), 256, 0, s>>>(h.down, w->gu, w->down(), inj);
+    launch_rows_q8<H, 256, true>(s, inj ? 260 : 256, h.down, w->gu, w->down(), inj, n);
     auto gate = w->down() + 256 * n;
-    rows_q8<256, 32><<<dim3(H, n), 32, 0, s>>>(h.up, w->down(), gate);
+    launch_rows_q8<256, 32>(s, H, h.up, w->down(), gate, nullptr, n);
     hc_gate<<<dim3(8, n), 256, 0, s>>>(w->gu, gate, x);
     return hipGetLastError();
 }
@@ -549,7 +758,7 @@ int navisalt_a2_dense(Ctx *c, const uint8_t *m, const float *x, float *y, int ro
         cols > 8192)
         return hipErrorInvalidValue;
     prepare<Batch><<<dim3(cols / 256, n), 256, 0, c->stream>>>(x, inv, c->w->act, seed);
-    project<true, Dense><<<dim3(rows / 16, n), 128, 0, c->stream>>>(m, c->w->act, y, cols / 256);
+    launch_dense_batch(c->stream, m, c->w->act, y, rows, cols / 256, n);
     return hipGetLastError();
 }
 int navisalt_a2_moe(Ctx *c, A2Experts e, const float *x, float *res, const float *inj, uint64_t seed, int n) {
@@ -557,19 +766,34 @@ int navisalt_a2_moe(Ctx *c, A2Experts e, const float *x, float *res, const float
         return hipErrorInvalidValue;
     auto s = c->stream;
     auto w = c->w;
-    rows_q8<D, 256><<<dim3(256, n), 256, 0, s>>>(e.router, x, w->gu);
+    launch_rows_q8<D, 256>(s, 256, e.router, x, w->gu, nullptr, n);
     route<<<n, 256, 0, s>>>(e, x, w->gu, w->ids, w->prob);
     prepare<Batch><<<dim3(8, n), 256, 0, s>>>(x, e.inv, w->act, seed);
     int bytes = e.fmt ? 401408 : 270336;
-    if (!e.fmt)
-        project<false, Pair, true>
-            <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
-    project<true, Pair, true>
-        <<<dim3(32, e.fmt ? n * 9 : n, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
-    prepare<Routed>
-        <<<dim3(2, n * 9), 256, 0, s>>>(w->gu, e.expert_dn, w->act, seed + 2, true, 0, e.shared_dn);
-    project<true, Down, true>
-        <<<dim3(128, n * 9), 128, 0, s>>>(e.hot, w->act, w->down(), 2, e.stride, w->ids, bytes, e);
+    if (n == 1) {
+        if (!e.fmt)
+            project<false, Pair, true>
+                <<<dim3(32, 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
+        project<true, Pair, true>
+            <<<dim3(32, e.fmt ? 9 : 1, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
+        prepare<Routed>
+            <<<dim3(2, 9), 256, 0, s>>>(w->gu, e.expert_dn, w->act, seed + 2, true, 0, e.shared_dn);
+        project<true, Down, true>
+            <<<dim3(128, 9), 128, 0, s>>>(e.hot, w->act, w->down(), 2, e.stride, w->ids, bytes, e);
+    } else {
+        if (!e.fmt)
+            project<false, Pair, true, true>
+                <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
+        else
+            project<true, Pair, true, true>
+                <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
+        launch_shared_batch<Pair>(s, e.shared, w->act, w->gu + 8 * 1024, n);
+        prepare<Routed>
+            <<<dim3(2, n * 9), 256, 0, s>>>(w->gu, e.expert_dn, w->act, seed + 2, true, 0, e.shared_dn);
+        project<true, Down, true, true>
+            <<<dim3(128, n * 8), 128, 0, s>>>(e.hot, w->act, w->down(), 2, e.stride, w->ids, bytes, e);
+        launch_shared_batch<Down>(s, e.shared, w->act + 8 * 2, w->down() + 8 * 2048, n);
+    }
     add_output<true><<<dim3(8, n), 256, 0, s>>>(res, w->down(), inj, w->prob);
     return hipGetLastError();
 }
@@ -1083,7 +1307,7 @@ int navisalt_a2_delta(Ctx *c, A2Delta l, const float *mixed, float *p, float *ou
     if (!c || n < 1 || n > NAVISALT_A2_BATCH)
         return hipErrorInvalidValue;
     auto s = c->stream;
-    rows_q8<D, 256><<<dim3(64, n), 256, 0, s>>>(l.ba, mixed, c->w->gu);
+    launch_rows_q8<D, 256>(s, 64, l.ba, mixed, c->w->gu, nullptr, n);
     convolution<<<64, 128, 0, s>>>(l, p, eps, n);
     recurrence<<<1024, 128, 0, s>>>(l, p, c->w->gu, out, n);
     delta_gate<<<dim3(32, n), 128, 0, s>>>(l.norm, p, out, eps);
@@ -1101,8 +1325,8 @@ int navisalt_a2_ple(Ctx *c, A2Ple l, const float *emb, float *res, float eps, in
     if (!c || n < 1 || n > NAVISALT_A2_BATCH)
         return hipErrorInvalidValue;
     auto w = c->w;
-    rows_q8<D, 32><<<dim3(H, n), 32, 0, c->stream>>>(l.key, emb, w->gu);
-    rows_q8<D, 32><<<dim3(D, n), 32, 0, c->stream>>>(l.value, emb, w->down());
+    launch_rows_q8<D, 32>(c->stream, H, l.key, emb, w->gu, nullptr, n);
+    launch_rows_q8<D, 32>(c->stream, D, l.value, emb, w->down(), nullptr, n);
     ple_gate<<<4, 256, 0, c->stream>>>(l, res, w->gu, w->down(), eps, pos, n);
     return hipGetLastError();
 }
