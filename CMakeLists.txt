@@ -118,6 +118,7 @@ add_subdirectory(plugins/hip_fused)
 add_subdirectory(plugins/serving)
 add_subdirectory(plugins/http_server)
 add_subdirectory(plugins/qwen4_engine)
+add_subdirectory(plugins/qwen4_weights)
 
 target_link_libraries(navisalt PRIVATE navisalt_serving navisalt_http_server)
 
