@@ -456,7 +456,8 @@ async function send(){
   ctrl=new AbortController();
   setBusy(true);
   const t0=performance.now();
-  let acc='',tokens=0;
+  let acc='',thinkAcc='',ansAcc='',tokens=0;
+  const composeAcc=()=>thinkAcc?('<think>'+thinkAcc+(ansAcc?'</think>'+ansAcc:'')):ansAcc;
   try{
     const resp=await fetch('/v1/chat/completions',{method:'POST',headers,body:JSON.stringify(body),signal:ctrl.signal});
     if(!resp.ok){
@@ -478,15 +479,24 @@ async function send(){
           if(data==='[DONE]')continue;
           try{
             const j=JSON.parse(data);
-            const delta=j.choices&&j.choices[0]&&j.choices[0].delta&&j.choices[0].delta.content;
-            if(delta){acc+=delta;tokens++;renderAssistant(ui.body,acc,expectThink);scrollEl.scrollTop=scrollEl.scrollHeight;}
+            const d=j.choices&&j.choices[0]&&j.choices[0].delta;
+            if(d){
+              let changed=false;
+              if(d.reasoning_content){thinkAcc+=d.reasoning_content;tokens++;changed=true;}
+              if(d.content){ansAcc+=d.content;tokens++;changed=true;}
+              if(changed){acc=composeAcc();renderAssistant(ui.body,acc,expectThink);scrollEl.scrollTop=scrollEl.scrollHeight;}
+            }
             if(j.usage&&j.usage.completion_tokens)tokens=j.usage.completion_tokens;
           }catch(_){}
         }
       }
+      if(thinkAcc&&!ansAcc)acc='<think>'+thinkAcc+'</think>';
     }else{
       const j=await resp.json();
-      acc=(j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||'';
+      const msg=j.choices&&j.choices[0]&&j.choices[0].message;
+      thinkAcc=(msg&&msg.reasoning_content)||'';
+      ansAcc=(msg&&msg.content)||'';
+      acc=thinkAcc?('<think>'+thinkAcc+'</think>'+ansAcc):ansAcc;
       tokens=(j.usage&&j.usage.completion_tokens)||Math.max(1,Math.round(acc.length/4));
       renderAssistant(ui.body,acc,expectThink);
     }

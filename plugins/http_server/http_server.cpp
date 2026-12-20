@@ -308,7 +308,7 @@ bool int_field_in_range(const JsonValue& obj, const char* key, int min_value, in
                         int def, int* out) {
     if (out == nullptr) return false;
     const JsonValue* v = obj.find(key);
-    if (!v) {
+    if (!v || v->type == JsonValue::NUL) {
         if (def < min_value || def > max_value) return false;
         *out = def;
         return true;
@@ -328,7 +328,7 @@ bool int_field_in_range(const JsonValue& obj, const char* key, int min_value, in
 bool float_field_in_range(const JsonValue& obj, const char* key, float def, float* out) {
     if (out == nullptr) return false;
     const JsonValue* v = obj.find(key);
-    if (!v) {
+    if (!v || v->type == JsonValue::NUL) {
         *out = def;
         return true;
     }
@@ -414,19 +414,23 @@ bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style,
     req = ChatRequest{};
     req.api_style = style;
     req.model = string_field(root, "model");
-    if (!int_field_in_range(root, "max_tokens", 1, max_tokens_limit, default_max_tokens,
-                            &req.max_tokens)) {
+    const JsonValue* mt = root.find("max_tokens");
+    const bool has_mt = mt && mt->type != JsonValue::NUL;
+    if (!int_field_in_range(root, has_mt ? "max_tokens" : "max_completion_tokens",
+                            1, max_tokens_limit, default_max_tokens, &req.max_tokens)) {
         return false;
     }
     if (!float_field_in_range(root, "temperature", default_temp, &req.temperature)) return false;
     if (const JsonValue* eff = root.find("reasoning_effort")) {
-        if (eff->type != JsonValue::STRING) return false;
-        const std::string& e = eff->str;
-        if (!e.empty() && e != "off" && e != "none" && e != "low" && e != "medium" &&
-            e != "high") {
-            return false;
+        if (eff->type != JsonValue::NUL) {
+            if (eff->type != JsonValue::STRING) return false;
+            const std::string& e = eff->str;
+            if (!e.empty() && e != "off" && e != "none" && e != "low" && e != "medium" &&
+                e != "high") {
+                return false;
+            }
+            req.reasoning_effort = e;
         }
-        req.reasoning_effort = e;
     }
     req.stream = bool_field(root, "stream", false);
     req.prompt = flatten_prompt(root, {});
@@ -864,8 +868,9 @@ void HttpServer::send_error(int fd, int status, const char* reason, const std::s
 bool HttpServer::generate(const ChatRequest& req,
                           const std::function<bool(const GenerationChunk&)>& on_chunk,
                           std::string& out_text, int& prompt_tokens, int& completion_tokens,
-                          std::string& stop_reason) {
+                          std::string& stop_reason, std::string* out_reasoning) {
     out_text.clear();
+    if (out_reasoning) out_reasoning->clear();
     prompt_tokens = 0;
     completion_tokens = 0;
     stop_reason.clear();
@@ -874,6 +879,7 @@ bool HttpServer::generate(const ChatRequest& req,
     bool client_ok = true;
     auto emit = [&](const GenerationChunk& chunk) -> bool {
         if (!chunk.text.empty()) out_text += chunk.text;
+        if (out_reasoning && !chunk.reasoning.empty()) *out_reasoning += chunk.reasoning;
         if (chunk.prompt_tokens > 0) prompt_tokens = chunk.prompt_tokens;
         if (chunk.completion_tokens > 0) completion_tokens = chunk.completion_tokens;
         if (!chunk.stop_reason.empty()) stop_reason = chunk.stop_reason;
@@ -888,7 +894,9 @@ bool HttpServer::generate(const ChatRequest& req,
     const bool ok = gen_fn_(req, emit);
     if (stop_reason.empty()) stop_reason = "stop";
     if (prompt_tokens <= 0) prompt_tokens = estimate_tokens(req.prompt);
-    if (completion_tokens <= 0) completion_tokens = estimate_tokens(out_text);
+    if (completion_tokens <= 0) {
+        completion_tokens = estimate_tokens(out_reasoning ? (*out_reasoning + out_text) : out_text);
+    }
     return ok && client_ok;
 }
 
@@ -1024,19 +1032,30 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             return;
         }
         auto on_chunk = [&](const GenerationChunk& chunk) -> bool {
-            if (chunk.text.empty()) return true;
+            if (chunk.text.empty() && chunk.reasoning.empty()) return true;
+            std::string delta = "{";
+            if (!chunk.reasoning.empty()) {
+                delta += "\"reasoning_content\":\"" + json_escape(chunk.reasoning) + "\"";
+            }
+            if (!chunk.text.empty()) {
+                if (!chunk.reasoning.empty()) delta += ",";
+                delta += "\"content\":\"" + json_escape(chunk.text) + "\"";
+            }
+            delta += "}";
             std::string event = "data: {\"id\":\"" + id +
                                 "\",\"object\":\"chat.completion.chunk\",\"created\":" +
                                 std::to_string(created) + ",\"model\":\"" + json_escape(model) +
-                                "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" +
-                                json_escape(chunk.text) + "\"},\"finish_reason\":null}]}\n\n";
+                                "\",\"choices\":[{\"index\":0,\"delta\":" + delta +
+                                ",\"finish_reason\":null}]}\n\n";
             return send_all(fd, event);
         };
         std::string out_text;
+        std::string out_reasoning;
         int prompt_tokens = 0;
         int completion_tokens = 0;
         std::string stop_reason;
-        const bool ok = generate(req, on_chunk, out_text, prompt_tokens, completion_tokens, stop_reason);
+        const bool ok = generate(req, on_chunk, out_text, prompt_tokens, completion_tokens,
+                                 stop_reason, &out_reasoning);
         metrics_.prompt_tokens_total.fetch_add(static_cast<uint64_t>(prompt_tokens));
         metrics_.completion_tokens_total.fetch_add(static_cast<uint64_t>(completion_tokens));
         if (!ok) {
@@ -1057,10 +1076,12 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     }
 
     std::string out_text;
+    std::string out_reasoning;
     int prompt_tokens = 0;
     int completion_tokens = 0;
     std::string stop_reason;
-    const bool ok = generate(req, nullptr, out_text, prompt_tokens, completion_tokens, stop_reason);
+    const bool ok = generate(req, nullptr, out_text, prompt_tokens, completion_tokens,
+                             stop_reason, &out_reasoning);
     metrics_.prompt_tokens_total.fetch_add(static_cast<uint64_t>(prompt_tokens));
     metrics_.completion_tokens_total.fetch_add(static_cast<uint64_t>(completion_tokens));
     if (!ok) {
@@ -1068,11 +1089,16 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         return;
     }
     const int total_tokens = prompt_tokens + completion_tokens;
+    std::string message = "{\"role\":\"assistant\"";
+    if (!out_reasoning.empty()) {
+        message += ",\"reasoning_content\":\"" + json_escape(out_reasoning) + "\"";
+    }
+    message += ",\"content\":\"" + json_escape(out_text) + "\"}";
     const std::string response =
         "{\"id\":\"" + id + "\",\"object\":\"chat.completion\",\"created\":" +
         std::to_string(created) + ",\"model\":\"" + json_escape(model) +
-        "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" +
-        json_escape(out_text) + "\"},\"finish_reason\":\"" + json_escape(stop_reason) +
+        "\",\"choices\":[{\"index\":0,\"message\":" + message +
+        ",\"finish_reason\":\"" + json_escape(stop_reason) +
         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
         ",\"completion_tokens\":" + std::to_string(completion_tokens) +
         ",\"total_tokens\":" + std::to_string(total_tokens) + "}}";

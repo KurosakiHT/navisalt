@@ -309,8 +309,6 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                   << ") — auto-generated API key: " << effective_key << std::endl;
     }
     const std::string model_id = model_id_from_dir(model_dir);
-    navisalt::serving::Int8KvPool kv_pool(kv_cfg);
-    navisalt::serving::SlotScheduler scheduler(max_slots, max_queue, &kv_pool);
 
     std::mutex serve_mu;
     uint64_t next_req_id = 1;
@@ -364,6 +362,13 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             return 1;
         }
     }
+    // Real runtime owns its GPU KV cache sized to max_seq; only attach the
+    // synthetic CPU Int8KvPool when running in placeholder mode.
+    std::unique_ptr<navisalt::serving::Int8KvPool> kv_pool;
+    if (!real_runtime) {
+        kv_pool = std::make_unique<navisalt::serving::Int8KvPool>(kv_cfg);
+    }
+    navisalt::serving::SlotScheduler scheduler(max_slots, max_queue, kv_pool.get());
 #else
     (void)max_seq;
     (void)reserve_mib;
@@ -371,6 +376,8 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
     (void)no_think;
     (void)use_sieve;
     (void)spec_mode;
+    navisalt::serving::Int8KvPool kv_pool(kv_cfg);
+    navisalt::serving::SlotScheduler scheduler(max_slots, max_queue, &kv_pool);
 #endif
 
     navisalt::GenerateFn gen_fn =
@@ -389,7 +396,13 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             admission.prompt_tokens = prompt_tokens;
             admission.enqueued_tick = tick++;
             admission.prefix_hash = prefix_hash;
-            if (!scheduler.submit(admission)) return false;
+            if (!scheduler.submit(admission)) {
+                std::cerr << "[navisalt] req#" << req_id
+                          << " rejected by scheduler (prompt_tokens=" << prompt_tokens
+                          << ", max_queue=" << max_queue
+                          << ", kv_blocks=" << kv_cfg.total_blocks << ")" << std::endl;
+                return false;
+            }
         }
 
         navisalt::serving::RunningSlot slot;
@@ -402,7 +415,11 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             const navisalt::serving::AdmitStatus status =
                 scheduler.admit_request(req_id, admit_tick, &slot);
             if (status == navisalt::serving::AdmitStatus::Admitted) break;
-            if (status == navisalt::serving::AdmitStatus::NotFound) return false;
+            if (status == navisalt::serving::AdmitStatus::NotFound) {
+                std::cerr << "[navisalt] req#" << req_id << " lost in scheduler queue"
+                          << std::endl;
+                return false;
+            }
             if (g_serve_stop.load(std::memory_order_relaxed)) {
                 scheduler.cancel(req_id);
                 return false;
@@ -445,6 +462,25 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                 eff_prompt = "Think thoroughly step by step and verify your reasoning before answering.\n\n" +
                              req.prompt;
             }
+            const bool eff_think = (no_think_override < 0) ? !no_think : (no_think_override == 0);
+            bool in_think = eff_think;
+            bool trim_post_think = false;
+            std::string think_buf;
+            auto emit_split = [&](const std::string& reasoning, const std::string& text) -> bool {
+                if (reasoning.empty() && text.empty()) return true;
+                navisalt::GenerationChunk chunk;
+                chunk.reasoning = reasoning;
+                chunk.text = text;
+                chunk.prompt_tokens =
+                    stats.prefill_tokens > 0 ? stats.prefill_tokens : prompt_tokens;
+                chunk.completion_tokens = produced;
+                chunk.stop_reason = "stop";
+                if (emit && !emit(chunk)) {
+                    aborted = true;
+                    return false;
+                }
+                return true;
+            };
             {
                 std::lock_guard<std::mutex> runtime_lock(runtime_mu);
                 try {
@@ -452,23 +488,65 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                         eff_prompt, n_predict, req.temperature, false, &generated, &stats, false,
                         [&](const std::string& piece) -> bool {
                             ++produced;
-                            navisalt::GenerationChunk chunk;
-                            chunk.text = piece;
-                            chunk.prompt_tokens =
-                                stats.prefill_tokens > 0 ? stats.prefill_tokens : prompt_tokens;
-                            chunk.completion_tokens = produced;
-                            chunk.stop_reason = "stop";
-                            if (emit && !emit(chunk)) {
-                                aborted = true;
-                                return false;
+                            if (in_think) {
+                                static constexpr char kCloseTag[] = "</think>";
+                                static constexpr size_t kCloseLen = 8;
+                                think_buf += piece;
+                                const size_t pos = think_buf.find(kCloseTag);
+                                if (pos != std::string::npos) {
+                                    const std::string rpart = think_buf.substr(0, pos);
+                                    std::string apart = think_buf.substr(pos + kCloseLen);
+                                    think_buf.clear();
+                                    in_think = false;
+                                    trim_post_think = true;
+                                    size_t skip = 0;
+                                    while (skip < apart.size() &&
+                                           (apart[skip] == '\n' || apart[skip] == '\r')) {
+                                        ++skip;
+                                    }
+                                    if (skip > 0) apart.erase(0, skip);
+                                    if (!apart.empty()) trim_post_think = false;
+                                    return emit_split(rpart, apart);
+                                }
+                                size_t hold = 0;
+                                const size_t max_hold =
+                                    std::min(think_buf.size(), kCloseLen - 1);
+                                for (size_t len = max_hold; len > 0; --len) {
+                                    if (think_buf.compare(think_buf.size() - len, len, kCloseTag,
+                                                          len) == 0) {
+                                        hold = len;
+                                        break;
+                                    }
+                                }
+                                if (think_buf.size() > hold) {
+                                    const std::string flush =
+                                        think_buf.substr(0, think_buf.size() - hold);
+                                    think_buf.erase(0, think_buf.size() - hold);
+                                    return emit_split(flush, "");
+                                }
+                                return true;
                             }
-                            return true;
+                            if (trim_post_think) {
+                                size_t skip = 0;
+                                while (skip < piece.size() &&
+                                       (piece[skip] == '\n' || piece[skip] == '\r')) {
+                                    ++skip;
+                                }
+                                if (skip == piece.size()) return true;
+                                trim_post_think = false;
+                                return emit_split("", piece.substr(skip));
+                            }
+                            return emit_split("", piece);
                         },
                         no_think_override);
                 } catch (const std::exception& e) {
                     std::cerr << "error: real generation failed: " << e.what() << "\n";
                     return false;
                 }
+            }
+            if (!aborted && in_think && !think_buf.empty()) {
+                emit_split(think_buf, "");
+                think_buf.clear();
             }
             const int prompt_tok = stats.prefill_tokens > 0 ? stats.prefill_tokens : prompt_tokens;
             const int completion_tok =

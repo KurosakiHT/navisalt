@@ -532,6 +532,59 @@ int main() {
         std::printf("PASS: non-loopback bind refused without key and authenticated with key\n");
     }
 
+    // 14. null optional fields and max_completion_tokens fallback (OpenCode compat).
+    {
+        const std::string compat_body =
+            R"({"model":"test","messages":[{"role":"user","content":"hi"}],"max_tokens":null,"max_completion_tokens":64,"temperature":null,"reasoning_effort":null,"stream":false})";
+        if (!raw_request(port, post_request("/v1/chat/completions", compat_body), resp) ||
+            status_of(resp) != 200) {
+            server.stop();
+            return fail("null optional fields / max_completion_tokens should return 200");
+        }
+        std::printf("PASS: null optional fields and max_completion_tokens accepted\n");
+    }
+
+    // 15. GenerationChunk.reasoning streams as reasoning_content separate from content.
+    {
+        auto rgen = [](const navisalt::ChatRequest&,
+                       const std::function<bool(const navisalt::GenerationChunk&)>& emit) {
+            navisalt::GenerationChunk c1;
+            c1.reasoning = "step one";
+            c1.prompt_tokens = 2;
+            c1.completion_tokens = 2;
+            if (!emit(c1)) return false;
+            navisalt::GenerationChunk c2;
+            c2.text = "final answer";
+            c2.done = true;
+            c2.prompt_tokens = 2;
+            c2.completion_tokens = 4;
+            return emit(c2);
+        };
+        navisalt::HttpServer rserver("127.0.0.1", 0, "reason-model", rgen);
+        if (!rserver.start()) return fail("reason server start failed");
+        const int rport = rserver.bound_port();
+        const std::string sbody =
+            R"({"model":"reason-model","messages":[{"role":"user","content":"q"}],"stream":true})";
+        if (!raw_request(rport, post_request("/v1/chat/completions", sbody), resp) ||
+            status_of(resp) != 200 ||
+            !contains(resp, R"("delta":{"reasoning_content":"step one"})") ||
+            !contains(resp, R"("delta":{"content":"final answer"})")) {
+            rserver.stop();
+            return fail("streaming reasoning_content split failed");
+        }
+        const std::string nbody =
+            R"({"model":"reason-model","messages":[{"role":"user","content":"q"}],"stream":false})";
+        if (!raw_request(rport, post_request("/v1/chat/completions", nbody), resp) ||
+            status_of(resp) != 200 ||
+            !contains(resp, R"("reasoning_content":"step one")") ||
+            !contains(resp, R"("content":"final answer")")) {
+            rserver.stop();
+            return fail("non-streaming reasoning_content split failed");
+        }
+        rserver.stop();
+        std::printf("PASS: reasoning_content emitted separately in stream and JSON responses\n");
+    }
+
     server.stop();
     std::printf("PASS: server stopped cleanly\n");
 

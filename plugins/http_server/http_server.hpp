@@ -28,6 +28,7 @@ struct ChatRequest {
 
 struct GenerationChunk {
     std::string text;
+    std::string reasoning;
     bool done = false;
     int prompt_tokens = 0;
     int completion_tokens = 0;
@@ -80,7 +81,7 @@ private:
     bool generate(const ChatRequest& req,
                   const std::function<bool(const GenerationChunk&)>& on_chunk,
                   std::string& out_text, int& prompt_tokens, int& completion_tokens,
-                  std::string& stop_reason);
+                  std::string& stop_reason, std::string* out_reasoning = nullptr);
 
     void handle_health(int fd);
     void handle_metrics(int fd);
