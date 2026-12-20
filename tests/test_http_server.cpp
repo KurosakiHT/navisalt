@@ -708,7 +708,8 @@ int main() {
         if (!raw_request(tport, post_request("/v1/chat/completions", tstream), resp) ||
             status_of(resp) != 200 || !saw_tools ||
             !contains(resp, R"("tool_calls":[{"index":0,"id":"call_42","type":"function","function":{"name":"skill","arguments":"{\"id\":\"localize-windows-vn-linux\"}"}}])") ||
-            !contains(resp, R"("finish_reason":"tool_calls")")) {
+            !contains(resp, R"("finish_reason":"tool_calls")") ||
+            !contains(resp, R"("usage":{"prompt_tokens":10,"completion_tokens":12,"total_tokens":22})")) {
             tserver.stop();
             return fail(("streaming tool_calls failed: " + resp).c_str());
         }

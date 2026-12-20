@@ -1503,13 +1503,17 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             finish_status(500);
             return;
         }
+        const int total_tokens = prompt_tokens + completion_tokens;
         const std::string final_reason =
             (emitted_tools || stop_reason == "tool_calls") ? "tool_calls" : stop_reason;
         const std::string final_event =
             "data: {\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
             std::to_string(created) + ",\"model\":\"" + json_escape(model) +
             "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" +
-            json_escape(final_reason) + "\"}]}\n\n";
+            json_escape(final_reason) + "\"}],\"usage\":{\"prompt_tokens\":" +
+            std::to_string(prompt_tokens) + ",\"completion_tokens\":" +
+            std::to_string(completion_tokens) + ",\"total_tokens\":" +
+            std::to_string(total_tokens) + "}}\n\n";
         send_all(fd, final_event);
         send_all(fd, "data: [DONE]\n\n");
         finish_status(200);
