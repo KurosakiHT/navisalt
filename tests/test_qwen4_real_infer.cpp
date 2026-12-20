@@ -429,6 +429,27 @@ int main() try {
             return 1;
         if (stats.hc_dn_ms || stats.qsa_ms || stats.ple_ms || stats.moe_ms || stats.lm_head_ms)
             throw std::runtime_error("Timing breakdown populated without profiling");
+        // A tool stop aborts mid-stream; keep the stepped KV prefix reusable.
+        int pieces = 0;
+        std::string partial;
+        RealRunStats early;
+        runtime.generate(first_prompt, 8, 0, true, &partial, &early, false,
+                         [&](const std::string &) { return ++pieces < 2; });
+        if (pieces != 2 || early.generated_ids.size() != 2)
+            throw std::runtime_error("Early stop did not emit two tokens");
+        const std::string extended = first_prompt + partial +
+            followup.substr(first_prompt.size() + text.size());
+        RealRunStats stopped_cached, stopped_cold;
+        std::string stopped_text, stopped_cold_text;
+        runtime.generate(extended, 12, 0, true, &stopped_text, &stopped_cached, false);
+        if (stopped_cached.prefix_cached_tokens <= early.prefill_tokens)
+            throw std::runtime_error("Early stop lost the stepped KV prefix");
+        runtime.generate("Unrelated", 1, 0, true, nullptr, nullptr, false);
+        runtime.generate(extended, 12, 0, true, &stopped_cold_text, &stopped_cold, false);
+        if (stopped_cold.prefix_cached_tokens || stopped_cached.generated_ids.empty() ||
+            stopped_cached.generated_ids != stopped_cold.generated_ids ||
+            stopped_text != stopped_cold_text)
+            throw std::runtime_error("Early stop cached continuation differs from cold run");
     }
     for (auto mode : {SpecMode::SAM_ONLY, SpecMode::MTP}) {
         cfg.spec_mode = mode;

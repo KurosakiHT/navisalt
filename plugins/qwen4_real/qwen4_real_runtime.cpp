@@ -1202,7 +1202,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
                                 const std::function<bool(const std::string &)> &on_piece,
                                 int no_think_override) {
     auto &r = *impl;
-    // Leave no reusable KV on exceptions or interrupted streaming.
+    // Leave no reusable KV on exceptions.
     std::vector<int32_t> previous_kv;
     previous_kv.swap(r.live_kv_tokens);
     require(count > 0 && temp >= 0 && std::isfinite(temp), "Invalid generation parameters");
@@ -1236,10 +1236,10 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         sam.seed_document(tokens.data(), tokens.size());
     if (r.mtp) {
         r.mtp->base = std::max(0, s.prefill_tokens - 64) / 4 * 4;
-        r.mtp->ensure_kv_capacity(s.prefill_tokens - r.mtp->base + count + 4);
+        r.mtp->ensure_kv_capacity(std::min<int>(s.prefill_tokens - r.mtp->base + 64, r.cfg.max_seq), 0);
     }
     s.prefix_cached_tokens = r.restore_prefix(tokens, previous_kv);
-    r.ensure_kv_capacity(std::min<int>(static_cast<int>(tokens.size()) + count, r.cfg.max_seq),
+    r.ensure_kv_capacity(std::min<int>(s.prefill_tokens + 16, r.cfg.max_seq),
                          s.prefix_cached_tokens);
     const int save_at = (r.mtp ? r.mtp->base : prompt_len - 1) / Impl::B * Impl::B;
     int last = 0;
@@ -1285,6 +1285,10 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
             break;
         start = Clock::now();
         int pos = tokens.size();
+        if (r.mtp) {
+            int local = pos - r.mtp->base;
+            r.mtp->ensure_kv_capacity(std::min<int>(local + 8, r.cfg.max_seq), std::max(0, local));
+        }
         tokens.push_back(next);
         spec::DraftBatch draft;
         int limit = std::min(4, count - emitted - 1);
@@ -1305,6 +1309,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         int n = draft.count + 1;
         tokens.insert(tokens.end(), draft.tokens, draft.tokens + draft.count);
         auto verify = Clock::now();
+        r.ensure_kv_capacity(std::min<int>(pos + n, r.cfg.max_seq), pos);
         r.step(tokens.data(), pos, n, n > 1, r.cfg.profile);
         std::array<int32_t, Impl::B> target{};
         std::vector<spec::SamplingDistribution> target_dist;
@@ -1364,7 +1369,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     }
     // The final prediction has not been stepped. tokens contains only
     // verified input rows, with any rejected suffix already rolled back.
-    if (!aborted && tokens.size() >= 16)
+    if (tokens.size() >= 16)
         r.save_prefix(tokens, tokens.size());
     auto &t = controller.telemetry;
     s.spec_steps = t.total_steps;
@@ -1396,9 +1401,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     }
     if (stats)
         *stats = std::move(s);
-    if (!aborted) {
-        r.live_kv_tokens = std::move(tokens);
-        r.live_kv_sparse = r.sparse;
-    }
+    r.live_kv_tokens = std::move(tokens);
+    r.live_kv_sparse = r.sparse;
 }
 } // namespace navisalt::qwen4
