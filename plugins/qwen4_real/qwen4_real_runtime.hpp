@@ -40,6 +40,7 @@ class Qwen4RealRuntime {
                   std::string *out_text, RealRunStats *stats, bool stream_stdout,
                   const std::function<bool(const std::string &)> &on_piece,
                   int no_think_override = -1);
+    void update_runtime_config(float top_p, int top_k, float presence_penalty, bool no_think);
 
   private:
     struct Impl;

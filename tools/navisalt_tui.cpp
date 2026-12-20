@@ -3,18 +3,28 @@
 #include "navisalt/hardware_probe.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <clocale>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
+#include <ctime>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <locale>
+#include <netinet/in.h>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -33,6 +43,15 @@ TuiResult run_navisalt_tui(const ServePreset& initial, const std::string& initia
     res.action = TuiAction::QUIT;
     res.preset = initial;
     return res;
+}
+
+void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset,
+                          const std::string& saved_path, const std::string& api_key) {
+    (void)self_exe;
+    (void)preset;
+    (void)saved_path;
+    (void)api_key;
+    std::cerr << "error: navisalt was built without ncurses support\n";
 }
 
 #else
@@ -1247,6 +1266,846 @@ TuiResult run_navisalt_tui(const ServePreset& initial, const std::string& initia
     }
 
     return result;
+}
+
+namespace {
+
+bool http_loopback_req(int port, const std::string& method, const std::string& path,
+                       const std::string& api_key, const std::string& body,
+                       int& out_status, std::string& out_body) {
+    out_status = 0;
+    out_body.clear();
+    if (port <= 0) return false;
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv {};
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return false;
+    }
+    std::ostringstream req;
+    req << method << " " << path << " HTTP/1.1\r\n"
+        << "Host: 127.0.0.1:" << port << "\r\n";
+    if (!api_key.empty()) {
+        req << "Authorization: Bearer " << api_key << "\r\n";
+    }
+    if (!body.empty()) {
+        req << "Content-Type: application/json\r\n"
+            << "Content-Length: " << body.size() << "\r\n";
+    }
+    req << "Connection: close\r\n\r\n" << body;
+    const std::string raw = req.str();
+    size_t sent = 0;
+    while (sent < raw.size()) {
+        const ssize_t n = ::send(fd, raw.data() + sent, raw.size() - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) {
+            ::close(fd);
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    std::string resp;
+    char buf[4096];
+    for (;;) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    if (resp.rfind("HTTP/1.1 ", 0) != 0 && resp.rfind("HTTP/1.0 ", 0) != 0) return false;
+    out_status = std::atoi(resp.c_str() + 9);
+    const size_t sep = resp.find("\r\n\r\n");
+    if (sep != std::string::npos) out_body = resp.substr(sep + 4);
+    return true;
+}
+
+std::string json_raw_field(const std::string& json, const std::string& key) {
+    const std::string pat = "\"" + key + "\":";
+    const size_t pos = json.find(pat);
+    if (pos == std::string::npos) return "";
+    size_t i = pos + pat.size();
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t')) ++i;
+    if (i >= json.size()) return "";
+    if (json[i] == '"') {
+        ++i;
+        std::string out;
+        while (i < json.size() && json[i] != '"') {
+            if (json[i] == '\\' && i + 1 < json.size()) ++i;
+            out.push_back(json[i++]);
+        }
+        return out;
+    }
+    size_t end = i;
+    while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != ' ') ++end;
+    return json.substr(i, end - i);
+}
+
+std::string prom_metric(const std::string& text, const std::string& name) {
+    const std::string prefix = name + " ";
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        if (nl == std::string::npos) nl = text.size();
+        const std::string line = text.substr(pos, nl - pos);
+        if (line.rfind(prefix, 0) == 0) {
+            return line.substr(prefix.size());
+        }
+        pos = nl + 1;
+    }
+    return "-";
+}
+
+std::vector<std::string> read_log_lines(const std::string& path) {
+    std::vector<std::string> lines;
+    std::ifstream in(path);
+    if (!in) return lines;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+int parse_port_from_log(const std::vector<std::string>& lines) {
+    static const std::string kMarker = "navisalt serve listening on http://";
+    for (const std::string& line : lines) {
+        const size_t pos = line.find(kMarker);
+        if (pos == std::string::npos) continue;
+        const size_t colon = line.rfind(':');
+        if (colon == std::string::npos || colon <= pos + kMarker.size() - 1) continue;
+        const int port = std::atoi(line.c_str() + colon + 1);
+        if (port > 0 && port <= 65535) return port;
+    }
+    return 0;
+}
+
+pid_t spawn_serve_detached(const std::string& self_exe, const ServePreset& preset,
+                           const std::string& saved_path, const std::string& api_key,
+                           const std::string& log_path) {
+    const int log_fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (log_fd < 0) return -1;
+
+    std::vector<std::string> args;
+    args.push_back(self_exe);
+    args.push_back("serve");
+    if (!saved_path.empty()) {
+        args.push_back("--preset");
+        args.push_back(saved_path);
+    } else {
+        if (!preset.model.empty()) {
+            args.push_back("--model");
+            args.push_back(preset.model);
+        }
+        args.push_back("--host");
+        args.push_back(preset.host);
+        args.push_back("--port");
+        args.push_back(std::to_string(preset.port));
+        args.push_back("--max-seq");
+        args.push_back(std::to_string(preset.max_seq));
+        args.push_back("--max-tokens");
+        args.push_back(std::to_string(preset.max_tokens));
+        args.push_back("--reserve-mib");
+        args.push_back(std::to_string(preset.reserve_mib));
+        args.push_back("--threads");
+        args.push_back(std::to_string(preset.threads));
+        args.push_back("--temp");
+        args.push_back(fmt_float2(preset.temp));
+        args.push_back("--top-p");
+        args.push_back(fmt_float2(preset.top_p));
+        args.push_back("--top-k");
+        args.push_back(std::to_string(preset.top_k));
+        args.push_back("--presence-penalty");
+        args.push_back(fmt_float2(preset.presence_penalty));
+        args.push_back("--max-slots");
+        args.push_back(std::to_string(preset.max_slots));
+        args.push_back("--max-queue");
+        args.push_back(std::to_string(preset.max_queue));
+        args.push_back("--kv-blocks");
+        args.push_back(std::to_string(preset.kv_blocks));
+        if (preset.spec == "mtp") args.push_back("--mtp");
+        else if (preset.spec == "sam-only") args.push_back("--sam-only");
+        else args.push_back("--no-spec");
+        if (preset.no_think) args.push_back("--no-think");
+        if (preset.sieve) args.push_back("--sieve");
+    }
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(log_fd);
+        return -1;
+    }
+    if (pid == 0) {
+        ::setsid();
+        const int devnull = ::open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+            ::close(devnull);
+        }
+        ::dup2(log_fd, STDOUT_FILENO);
+        ::dup2(log_fd, STDERR_FILENO);
+        ::close(log_fd);
+        if (!api_key.empty()) ::setenv("NAVISALT_API_KEY", api_key.c_str(), 1);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (std::string& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        ::execv(self_exe.c_str(), argv.data());
+        _exit(127);
+    }
+    ::close(log_fd);
+    return pid;
+}
+
+void view_logs_modal(const std::string& log_path, bool use_color) {
+    bool follow = true;
+    int scroll = 0;
+    ::timeout(500);
+    for (;;) {
+        int rows = 0;
+        int cols = 0;
+        getmaxyx(stdscr, rows, cols);
+        const std::vector<std::string> lines = read_log_lines(log_path);
+        const int body_h = std::max(1, rows - 4);
+        const int max_scroll = std::max(0, static_cast<int>(lines.size()) - body_h);
+        if (follow) scroll = max_scroll;
+        else scroll = std::clamp(scroll, 0, max_scroll);
+
+        ::erase();
+        if (use_color) ::attron(COLOR_PAIR(kColorHeader) | A_BOLD);
+        ::mvprintw(0, 1, "%s",
+                   clip_text("navisalt — Server Logs (" + log_path + ")", cols - 2).c_str());
+        if (use_color) ::attroff(COLOR_PAIR(kColorHeader) | A_BOLD);
+        draw_hline(1, cols);
+
+        if (lines.empty()) {
+            ::mvprintw(2, 2, "(log file is empty)");
+        } else {
+            for (int i = 0; i < body_h && (scroll + i) < static_cast<int>(lines.size()); ++i) {
+                ::mvprintw(2 + i, 1, "%s",
+                           clip_text(lines[static_cast<size_t>(scroll + i)], cols - 2).c_str());
+            }
+        }
+
+        draw_hline(rows - 2, cols);
+        ::attron(A_BOLD);
+        const std::string bar =
+            std::string("[Up/Down/PgUp/PgDn] Scroll   [f] Follow: ") + (follow ? "ON" : "OFF") +
+            "   [Esc/Enter/q] Back";
+        ::mvprintw(rows - 1, 1, "%s", clip_text(bar, cols - 2).c_str());
+        ::attroff(A_BOLD);
+        ::refresh();
+
+        const int ch = ::getch();
+        if (ch == ERR || ch == KEY_RESIZE) continue;
+        if (ch == KEY_UP || ch == 'k') {
+            follow = false;
+            --scroll;
+        } else if (ch == KEY_DOWN || ch == 'j') {
+            follow = false;
+            ++scroll;
+        } else if (ch == KEY_PPAGE) {
+            follow = false;
+            scroll -= body_h;
+        } else if (ch == KEY_NPAGE) {
+            follow = false;
+            scroll += body_h;
+        } else if (ch == 'f') {
+            follow = !follow;
+        } else if (ch == 27 || ch == 'q' || ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+            break;
+        }
+    }
+}
+
+struct LiveCfg {
+    float temp = 0.0f;
+    float top_p = 0.95f;
+    int top_k = 20;
+    float presence_penalty = 0.0f;
+    int max_tokens = 256;
+    int max_seq = 2048;
+    bool no_think = false;
+};
+
+void runtime_settings_modal(int port, const std::string& api_key, LiveCfg& cfg, bool use_color,
+                            std::string& mon_status, bool& mon_err) {
+    static const std::vector<float> kTemps = {0.0f, 0.2f, 0.4f, 0.6f, 0.7f, 0.8f, 1.0f, 1.2f};
+    static const std::vector<float> kTopPs = {0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 1.00f};
+    static const std::vector<int> kTopKs = {0, 10, 20, 40, 50, 80, 100};
+    static const std::vector<float> kPres = {0.0f, 0.2f, 0.5f, 0.8f, 1.0f, 1.2f, 1.5f, 2.0f};
+    static const std::vector<int> kMaxToks = {256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
+    static const std::array<const char*, 6> kLabels = {
+        "Temperature", "Top-P", "Top-K", "Presence Penalty", "Output Limit", "Thinking Mode"
+    };
+
+    LiveCfg draft = cfg;
+    int sel = 0; // 0..5 fields, 6 = Apply, 7 = Cancel
+    bool focus_btn = false;
+    int btn = 0; // 0 = Apply, 1 = Cancel
+    bool editing = false;
+    std::string edit_buf;
+    std::string note = "Edit values live — select [ Apply ] to push to running server";
+    bool note_err = false;
+    ::timeout(-1);
+
+    for (;;) {
+        int rows = 0;
+        int cols = 0;
+        getmaxyx(stdscr, rows, cols);
+        const int win_w = std::max(46, std::min(cols - 4, 68));
+        const int win_h = 14;
+        const int win_y = std::max(0, (rows - win_h) / 2);
+        const int win_x = std::max(0, (cols - win_w) / 2);
+        WINDOW* win = ::newwin(win_h, win_w, win_y, win_x);
+        if (!win) break;
+        ::keypad(win, TRUE);
+
+        ::werase(win);
+        ::box(win, 0, 0);
+        if (use_color) ::wattron(win, COLOR_PAIR(kColorHeader) | A_BOLD);
+        ::mvwprintw(win, 0, 2, " Runtime Settings ");
+        if (use_color) ::wattroff(win, COLOR_PAIR(kColorHeader) | A_BOLD);
+
+        const std::array<std::string, 6> vals = {
+            fmt_float2(draft.temp),
+            fmt_float2(draft.top_p),
+            std::to_string(draft.top_k),
+            fmt_float2(draft.presence_penalty),
+            std::to_string(draft.max_tokens),
+            draft.no_think ? "disabled" : "enabled"
+        };
+
+        int cy = -1;
+        int cx = -1;
+        for (int i = 0; i < 6; ++i) {
+            const bool active = (!focus_btn && sel == i);
+            if (active && editing) {
+                if (use_color) ::wattron(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+                else ::wattron(win, A_REVERSE | A_BOLD);
+                ::mvwprintw(win, 2 + i, 2, "%-19s", kLabels[static_cast<size_t>(i)]);
+                if (use_color) ::wattroff(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+                else ::wattroff(win, A_REVERSE | A_BOLD);
+                ::wattron(win, A_UNDERLINE);
+                ::mvwprintw(win, 2 + i, 22, "%-*s", win_w - 25,
+                            clip_text(edit_buf, win_w - 25).c_str());
+                ::wattroff(win, A_UNDERLINE);
+                cy = 2 + i;
+                cx = std::min(win_w - 2, 22 + static_cast<int>(edit_buf.size()));
+            } else {
+                if (active) {
+                    if (use_color) ::wattron(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+                    else ::wattron(win, A_REVERSE | A_BOLD);
+                }
+                ::mvwprintw(win, 2 + i, 2, "%-19s %-*s", kLabels[static_cast<size_t>(i)],
+                            win_w - 24, clip_text(vals[static_cast<size_t>(i)], win_w - 24).c_str());
+                if (active) {
+                    if (use_color) ::wattroff(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+                    else ::wattroff(win, A_REVERSE | A_BOLD);
+                }
+            }
+        }
+
+        // Buttons row
+        const int bx = win_w / 2 - 12;
+        if (focus_btn && btn == 0) {
+            if (use_color) ::wattron(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+            else ::wattron(win, A_REVERSE | A_BOLD);
+        }
+        ::mvwprintw(win, 9, bx, " [ Apply ] ");
+        if (focus_btn && btn == 0) {
+            if (use_color) ::wattroff(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+            else ::wattroff(win, A_REVERSE | A_BOLD);
+        }
+        if (focus_btn && btn == 1) {
+            if (use_color) ::wattron(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+            else ::wattron(win, A_REVERSE | A_BOLD);
+        }
+        ::mvwprintw(win, 9, bx + 13, " [ Cancel ] ");
+        if (focus_btn && btn == 1) {
+            if (use_color) ::wattroff(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+            else ::wattroff(win, A_REVERSE | A_BOLD);
+        }
+
+        if (use_color) ::wattron(win, COLOR_PAIR(note_err ? kColorStatusErr : kColorHint));
+        ::mvwprintw(win, 11, 2, "%s", clip_text(note, win_w - 4).c_str());
+        if (use_color) ::wattroff(win, COLOR_PAIR(note_err ? kColorStatusErr : kColorHint));
+        ::mvwprintw(win, 12, 2, "%s",
+                    clip_text("[Up/Down] Move  [Left/Right] Change  [Enter] Edit/Select  [Tab] Buttons  [Esc] Cancel",
+                              win_w - 4)
+                        .c_str());
+        if (editing && cy >= 0 && cx >= 0) ::wmove(win, cy, cx);
+        ::wrefresh(win);
+
+        const int ch = ::wgetch(win);
+        ::delwin(win);
+
+        if (editing) {
+            if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+                float fv = 0.0f;
+                int iv = 0;
+                note_err = false;
+                if (sel == 0 && parse_float_range(edit_buf, 0.0f, true, 2.0f, fv)) draft.temp = fv;
+                else if (sel == 1 && parse_float_range(edit_buf, 0.0f, false, 1.0f, fv)) draft.top_p = fv;
+                else if (sel == 2 && parse_int_range(edit_buf, 0, std::numeric_limits<int>::max(), iv)) draft.top_k = iv;
+                else if (sel == 3 && parse_float_range(edit_buf, 0.0f, true, 2.0f, fv)) draft.presence_penalty = fv;
+                else if (sel == 4 && parse_int_range(edit_buf, 1, draft.max_seq, iv)) draft.max_tokens = iv;
+                else {
+                    note = "Value out of range";
+                    note_err = true;
+                }
+                editing = false;
+                ::curs_set(0);
+            } else if (ch == 27) {
+                editing = false;
+                ::curs_set(0);
+            } else if (ch == 21) {
+                edit_buf.clear();
+            } else if (ch == KEY_BACKSPACE || ch == 127 || ch == 8) {
+                if (!edit_buf.empty()) edit_buf.pop_back();
+            } else if (ch >= 32 && ch <= 126) {
+                edit_buf.push_back(static_cast<char>(ch));
+            }
+            continue;
+        }
+        if (ch == 27) break;
+        if (ch == '\t') {
+            focus_btn = !focus_btn;
+            continue;
+        }
+        if (focus_btn) {
+            if (ch == KEY_UP || ch == 'k') {
+                focus_btn = false;
+                sel = 5;
+            } else if (ch == KEY_DOWN || ch == 'j') {
+                focus_btn = false;
+                sel = 0;
+            } else if (ch == KEY_LEFT || ch == 'h' || ch == KEY_RIGHT || ch == 'l') {
+                btn = 1 - btn;
+            } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER || ch == ' ') {
+                if (btn == 1) break;
+                std::ostringstream js;
+                js.imbue(std::locale::classic());
+                js << std::fixed << std::setprecision(2)
+                   << "{\"default_temp\":" << draft.temp
+                   << ",\"top_p\":" << draft.top_p
+                   << ",\"top_k\":" << draft.top_k
+                   << ",\"presence_penalty\":" << draft.presence_penalty
+                   << ",\"max_tokens\":" << draft.max_tokens
+                   << ",\"no_think\":" << (draft.no_think ? "true" : "false") << "}";
+                int st = 0;
+                std::string rb;
+                if (http_loopback_req(port, "POST", "/v1/runtime/config", api_key, js.str(), st, rb) &&
+                    st == 200) {
+                    cfg = draft;
+                    mon_status = "Runtime settings applied";
+                    mon_err = false;
+                    break;
+                }
+                note = st > 0 ? ("Apply failed (HTTP " + std::to_string(st) + ")")
+                              : "Server not ready yet";
+                note_err = true;
+            }
+            continue;
+        }
+        if (ch == KEY_UP || ch == 'k') {
+            if (sel == 0) focus_btn = true;
+            else --sel;
+        } else if (ch == KEY_DOWN || ch == 'j') {
+            if (sel == 5) focus_btn = true;
+            else ++sel;
+        } else if (ch == KEY_LEFT || ch == 'h' || ch == KEY_RIGHT || ch == ' ') {
+            const int dir = (ch == KEY_LEFT || ch == 'h') ? -1 : 1;
+            if (sel == 0) draft.temp = cycle_float(kTemps, draft.temp, dir);
+            else if (sel == 1) draft.top_p = cycle_float(kTopPs, draft.top_p, dir);
+            else if (sel == 2) draft.top_k = cycle_int(kTopKs, draft.top_k, dir);
+            else if (sel == 3) draft.presence_penalty = cycle_float(kPres, draft.presence_penalty, dir);
+            else if (sel == 4) {
+                std::vector<int> choices;
+                for (int v : kMaxToks) {
+                    if (v <= draft.max_seq) choices.push_back(v);
+                }
+                if (choices.empty()) choices.push_back(draft.max_seq);
+                draft.max_tokens = cycle_int(choices, draft.max_tokens, dir);
+            } else if (sel == 5) {
+                draft.no_think = !draft.no_think;
+            }
+        } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
+            if (sel == 5) {
+                draft.no_think = !draft.no_think;
+            } else {
+                edit_buf = vals[static_cast<size_t>(sel)];
+                editing = true;
+                ::curs_set(1);
+            }
+        }
+    }
+    ::timeout(500);
+}
+
+int exit_monitor_modal(bool server_alive, bool use_color) {
+    static const std::array<const char*, 3> kOpts = {
+        "Exit TUI & Stop Server",
+        "Exit TUI (Keep Server Running)",
+        "Stay in Monitor"
+    };
+    int rows = 0;
+    int cols = 0;
+    getmaxyx(stdscr, rows, cols);
+    const int win_w = 40;
+    const int win_h = 8;
+    const int win_y = std::max(0, (rows - win_h) / 2);
+    const int win_x = std::max(0, (cols - win_w) / 2);
+
+    WINDOW* win = ::newwin(win_h, win_w, win_y, win_x);
+    if (!win) return 2;
+    ::keypad(win, TRUE);
+    ::timeout(-1);
+
+    int sel = server_alive ? 0 : 1;
+    int chosen = 2;
+    for (;;) {
+        ::werase(win);
+        ::box(win, 0, 0);
+        if (use_color) ::wattron(win, COLOR_PAIR(kColorHeader) | A_BOLD);
+        ::mvwprintw(win, 0, 2, " Exit Monitor ");
+        if (use_color) ::wattroff(win, COLOR_PAIR(kColorHeader) | A_BOLD);
+
+        for (int i = 0; i < 3; ++i) {
+            if (i == sel) {
+                if (use_color) {
+                    if (i == 0) ::wattron(win, COLOR_PAIR(kColorStatusErr) | A_REVERSE | A_BOLD);
+                    else ::wattron(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+                } else {
+                    ::wattron(win, A_REVERSE);
+                }
+            }
+            ::mvwprintw(win, 2 + i, 2, "%-*s", win_w - 4, kOpts[static_cast<size_t>(i)]);
+            if (i == sel) {
+                if (use_color) {
+                    if (i == 0) ::wattroff(win, COLOR_PAIR(kColorStatusErr) | A_REVERSE | A_BOLD);
+                    else ::wattroff(win, COLOR_PAIR(kColorSelected) | A_BOLD);
+                } else {
+                    ::wattroff(win, A_REVERSE);
+                }
+            }
+        }
+        ::wrefresh(win);
+
+        const int ch = ::wgetch(win);
+        if (ch == KEY_UP || ch == 'k') sel = (sel + 2) % 3;
+        else if (ch == KEY_DOWN || ch == 'j') sel = (sel + 1) % 3;
+        else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER || ch == ' ') {
+            chosen = sel;
+            break;
+        } else if (ch == 27) {
+            chosen = 2;
+            break;
+        }
+    }
+    ::delwin(win);
+    ::timeout(500);
+    return chosen;
+}
+
+} // namespace
+
+void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset,
+                          const std::string& saved_path, const std::string& api_key) {
+    const std::string log_path = "/tmp/navisalt_serve_" + std::to_string(::getpid()) + "_" +
+                                 std::to_string(static_cast<long long>(::time(nullptr))) + ".log";
+    const pid_t child_pid = spawn_serve_detached(self_exe, preset, saved_path, api_key, log_path);
+    if (child_pid < 0) {
+        std::cerr << "error: failed to spawn navisalt serve process\n";
+        return;
+    }
+
+    const HardwareInfo hw = probe_hardware();
+    int bound_port = preset.port;
+    bool child_alive = true;
+    int child_exit_code = 0;
+    bool keep_running = false;
+
+    LiveCfg live_cfg;
+    live_cfg.temp = preset.temp;
+    live_cfg.top_p = preset.top_p;
+    live_cfg.top_k = preset.top_k;
+    live_cfg.presence_penalty = preset.presence_penalty;
+    live_cfg.max_tokens = preset.max_tokens;
+    live_cfg.max_seq = preset.max_seq;
+    live_cfg.no_think = preset.no_think;
+
+    std::string model_name = preset.model.empty() ? "(placeholder)" : preset.model;
+    std::string rss_str = "-", swap_str = "-", evict_str = "-";
+    std::string active_conns = "-", req_ok = "0", req_total = "0", req_err = "0";
+    std::string prompt_tok = "0", comp_tok = "0";
+    bool server_online = false;
+    std::string status = "Starting server...";
+    bool status_err = false;
+    int btn_sel = 0; // 0=Logs, 1=Runtime Settings, 2=Exit
+
+    {
+        NcursesSession session;
+        if (!session.active) {
+            std::cerr << "navisalt serve running (PID " << child_pid << "), log: " << log_path
+                      << "\n";
+            return;
+        }
+        ::timeout(500);
+
+        for (;;) {
+            if (child_alive) {
+                int st = 0;
+                const pid_t w = ::waitpid(child_pid, &st, WNOHANG);
+                if (w == child_pid) {
+                    child_alive = false;
+                    server_online = false;
+                    child_exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                    status = "Server exited (code " + std::to_string(child_exit_code) +
+                             ") — press [ View Logs ] for details";
+                    status_err = (child_exit_code != 0);
+                }
+            }
+
+            const std::vector<std::string> log_lines = read_log_lines(log_path);
+            if (bound_port == 0) {
+                const int parsed = parse_port_from_log(log_lines);
+                if (parsed > 0) bound_port = parsed;
+            }
+
+            if (child_alive && bound_port > 0) {
+                int hst = 0;
+                std::string hbody;
+                if (http_loopback_req(bound_port, "GET", "/health", api_key, "", hst, hbody) &&
+                    hst == 200) {
+                    server_online = true;
+                    const std::string m = json_raw_field(hbody, "model");
+                    if (!m.empty()) model_name = m;
+                    const std::string rss = json_raw_field(hbody, "vm_rss_kb");
+                    if (!rss.empty()) {
+                        rss_str = std::to_string(std::strtoull(rss.c_str(), nullptr, 10) / 1024ull) + " MiB";
+                    }
+                    const std::string sw = json_raw_field(hbody, "vm_swap_kb");
+                    if (!sw.empty()) swap_str = sw + " kB";
+                    const std::string ev = json_raw_field(hbody, "amd_evicted_vram_kib");
+                    if (!ev.empty()) evict_str = ev + " KiB";
+                    const std::string dt = json_raw_field(hbody, "default_temp");
+                    if (!dt.empty()) parse_float_range(dt, 0.0f, true, 2.0f, live_cfg.temp);
+                    const std::string tp = json_raw_field(hbody, "top_p");
+                    if (!tp.empty()) parse_float_range(tp, 0.0f, false, 1.0f, live_cfg.top_p);
+                    const std::string tk = json_raw_field(hbody, "top_k");
+                    if (!tk.empty()) parse_int_range(tk, 0, std::numeric_limits<int>::max(), live_cfg.top_k);
+                    const std::string pp = json_raw_field(hbody, "presence_penalty");
+                    if (!pp.empty()) parse_float_range(pp, 0.0f, true, 2.0f, live_cfg.presence_penalty);
+                    const std::string ms = json_raw_field(hbody, "max_seq");
+                    if (!ms.empty()) parse_int_range(ms, 1, std::numeric_limits<int>::max(), live_cfg.max_seq);
+                    const std::string mt = json_raw_field(hbody, "max_tokens");
+                    if (!mt.empty()) parse_int_range(mt, 1, live_cfg.max_seq, live_cfg.max_tokens);
+                    const std::string nt = json_raw_field(hbody, "no_think");
+                    if (nt == "true") live_cfg.no_think = true;
+                    else if (nt == "false") live_cfg.no_think = false;
+
+                    int mst = 0;
+                    std::string mbody;
+                    if (http_loopback_req(bound_port, "GET", "/metrics", api_key, "", mst, mbody) &&
+                        mst == 200) {
+                        active_conns = prom_metric(mbody, "navisalt_active_connections");
+                        req_total = prom_metric(mbody, "navisalt_requests_total");
+                        req_ok = prom_metric(mbody, "navisalt_requests_ok_total");
+                        req_err = prom_metric(mbody, "navisalt_requests_error_total");
+                        prompt_tok = prom_metric(mbody, "navisalt_prompt_tokens_total");
+                        comp_tok = prom_metric(mbody, "navisalt_completion_tokens_total");
+                    }
+                    if (status == "Starting server...") {
+                        status = "Server online";
+                        status_err = false;
+                    }
+                } else {
+                    server_online = false;
+                }
+            }
+
+            int rows = 0;
+            int cols = 0;
+            getmaxyx(stdscr, rows, cols);
+            ::erase();
+            draw_header(hw, "navisalt — Engine Monitor", cols, session.use_color);
+
+            int y = 3;
+            const std::string state_txt = !child_alive
+                ? ("EXITED (code " + std::to_string(child_exit_code) + ")")
+                : (server_online ? ("ONLINE (PID " + std::to_string(child_pid) + ")")
+                                 : ("LOADING MODEL... (PID " + std::to_string(child_pid) + ")"));
+            if (session.use_color) {
+                ::attron(COLOR_PAIR(!child_alive ? kColorStatusErr
+                                                 : (server_online ? kColorStatusOk : kColorHint)) |
+                         A_BOLD);
+            }
+            ::mvprintw(y++, 2, "Status:   %s", clip_text(state_txt, cols - 14).c_str());
+            if (session.use_color) {
+                ::attroff(COLOR_PAIR(!child_alive ? kColorStatusErr
+                                                  : (server_online ? kColorStatusOk : kColorHint)) |
+                          A_BOLD);
+            }
+            const std::string url = bound_port > 0
+                ? ("http://" + preset.host + ":" + std::to_string(bound_port) + "/")
+                : "(binding...)";
+            ::mvprintw(y++, 2, "WebUI:    %s", clip_text(url, cols - 14).c_str());
+            ::mvprintw(y++, 2, "Model:    %s  (spec=%s, max_seq=%d)",
+                       clip_text(model_name, std::max(8, cols - 40)).c_str(),
+                       preset.spec.c_str(), live_cfg.max_seq);
+            ::mvprintw(y++, 2, "Memory:   RSS=%s   Swap=%s   Evicted=%s",
+                       rss_str.c_str(), swap_str.c_str(), evict_str.c_str());
+            ::mvprintw(y++, 2, "Traffic:  active=%s   req=%s (ok=%s, err=%s)   tok_in=%s   tok_out=%s",
+                       active_conns.c_str(), req_total.c_str(), req_ok.c_str(), req_err.c_str(),
+                       prompt_tok.c_str(), comp_tok.c_str());
+            ::mvprintw(y++, 2, "Runtime:  temp=%s   top_p=%s   top_k=%d   pres=%s   max_tok=%d   think=%s",
+                       fmt_float2(live_cfg.temp).c_str(), fmt_float2(live_cfg.top_p).c_str(),
+                       live_cfg.top_k, fmt_float2(live_cfg.presence_penalty).c_str(),
+                       live_cfg.max_tokens, live_cfg.no_think ? "off" : "on");
+            ::mvprintw(y++, 2, "Log:      %s", clip_text(log_path, cols - 14).c_str());
+
+            draw_hline(y++, cols);
+            if (y < rows - 5) {
+                if (session.use_color) ::attron(COLOR_PAIR(kColorHeader) | A_BOLD);
+                ::mvprintw(y++, 2, "Recent Logs");
+                if (session.use_color) ::attroff(COLOR_PAIR(kColorHeader) | A_BOLD);
+                const int avail = std::max(0, std::min(5, rows - 5 - y));
+                const int start = std::max(0, static_cast<int>(log_lines.size()) - avail);
+                for (int i = 0; i < avail && (start + i) < static_cast<int>(log_lines.size()); ++i) {
+                    ::mvprintw(y++, 2, "%s",
+                               clip_text(log_lines[static_cast<size_t>(start + i)], cols - 4).c_str());
+                }
+            }
+
+            const int sep_y = std::max(y, rows - 4);
+            draw_hline(sep_y, cols);
+            if (sep_y + 1 < rows) {
+                static const std::array<const char*, 3> kBtns = {
+                    "View Logs", "Runtime Settings", "Exit"
+                };
+                int bx = 2;
+                for (int b = 0; b < 3; ++b) {
+                    const std::string lbl = std::string(" [ ") + kBtns[static_cast<size_t>(b)] + " ] ";
+                    if (b == btn_sel) {
+                        if (session.use_color) ::attron(COLOR_PAIR(kColorSelected) | A_BOLD);
+                        else ::attron(A_REVERSE | A_BOLD);
+                    } else {
+                        ::attron(A_BOLD);
+                    }
+                    if (bx + static_cast<int>(lbl.size()) < cols) {
+                        ::mvprintw(sep_y + 1, bx, "%s", lbl.c_str());
+                    }
+                    if (b == btn_sel) {
+                        if (session.use_color) ::attroff(COLOR_PAIR(kColorSelected) | A_BOLD);
+                        else ::attroff(A_REVERSE | A_BOLD);
+                    } else {
+                        ::attroff(A_BOLD);
+                    }
+                    bx += static_cast<int>(lbl.size()) + 2;
+                }
+            }
+            if (sep_y + 2 < rows) {
+                if (session.use_color) ::attron(COLOR_PAIR(status_err ? kColorStatusErr : kColorStatusOk));
+                ::mvprintw(sep_y + 2, 1, "%s", clip_text(status, cols - 2).c_str());
+                if (session.use_color) ::attroff(COLOR_PAIR(status_err ? kColorStatusErr : kColorStatusOk));
+            }
+            if (sep_y + 3 < rows) {
+                ::attron(A_BOLD);
+                ::mvprintw(sep_y + 3, 1, "%s",
+                           clip_text("[Left/Right/Tab] Select   [Enter] Open   [l] Logs   [s] Runtime Settings   [q] Exit",
+                                     cols - 2)
+                               .c_str());
+                ::attroff(A_BOLD);
+            }
+
+            ::refresh();
+
+            const int ch = ::getch();
+            if (ch == ERR || ch == KEY_RESIZE) continue;
+            if (ch == KEY_LEFT || ch == 'h') {
+                btn_sel = (btn_sel + 2) % 3;
+            } else if (ch == KEY_RIGHT || ch == '\t') {
+                btn_sel = (btn_sel + 1) % 3;
+            } else if (ch == 'l') {
+                view_logs_modal(log_path, session.use_color);
+            } else if (ch == 's') {
+                runtime_settings_modal(bound_port, api_key, live_cfg, session.use_color,
+                                       status, status_err);
+            } else if (ch == 'q') {
+                const int ex = exit_monitor_modal(child_alive, session.use_color);
+                if (ex == 0) {
+                    keep_running = false;
+                    break;
+                }
+                if (ex == 1) {
+                    keep_running = true;
+                    break;
+                }
+            } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER || ch == ' ') {
+                if (btn_sel == 0) {
+                    view_logs_modal(log_path, session.use_color);
+                } else if (btn_sel == 1) {
+                    runtime_settings_modal(bound_port, api_key, live_cfg, session.use_color,
+                                           status, status_err);
+                } else {
+                    const int ex = exit_monitor_modal(child_alive, session.use_color);
+                    if (ex == 0) {
+                        keep_running = false;
+                        break;
+                    }
+                    if (ex == 1) {
+                        keep_running = true;
+                        break;
+                    }
+                }
+            }
+        }
+        ::timeout(-1);
+    }
+
+    if (!keep_running && child_alive) {
+        ::kill(child_pid, SIGTERM);
+        bool exited = false;
+        for (int i = 0; i < 60; ++i) {
+            int st = 0;
+            if (::waitpid(child_pid, &st, WNOHANG) == child_pid) {
+                exited = true;
+                break;
+            }
+            ::usleep(50000);
+        }
+        if (!exited) {
+            ::kill(child_pid, SIGKILL);
+            int st = 0;
+            ::waitpid(child_pid, &st, 0);
+        }
+        std::cout << "navisalt server stopped (PID " << child_pid << "). Log: " << log_path << "\n";
+    } else if (keep_running && child_alive) {
+        std::cout << "navisalt server still running in background (PID " << child_pid << ")\n";
+        if (bound_port > 0) {
+            std::cout << "  WebUI: http://" << preset.host << ":" << bound_port << "/\n";
+        }
+        std::cout << "  Log:   " << log_path << "\n"
+                  << "  Stop:  kill " << child_pid << "\n";
+    }
 }
 
 #endif // NAVISALT_HAS_NCURSES

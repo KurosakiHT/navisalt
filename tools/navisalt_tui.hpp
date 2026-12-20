@@ -16,6 +16,8 @@ struct TuiResult {
 };
 
 TuiResult run_navisalt_tui(const ServePreset& initial, const std::string& initial_preset_path);
+void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset,
+                          const std::string& saved_path, const std::string& api_key);
 
 } // namespace navisalt
 

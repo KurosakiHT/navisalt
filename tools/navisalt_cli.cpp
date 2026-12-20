@@ -380,6 +380,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
     navisalt::serving::SlotScheduler scheduler(max_slots, max_queue, &kv_pool);
 #endif
 
+    std::atomic<bool> live_no_think{no_think};
     navisalt::GenerateFn gen_fn =
         [&](const navisalt::ChatRequest& req,
             const std::function<bool(const navisalt::GenerationChunk&)>& emit) -> bool {
@@ -462,7 +463,9 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                 eff_prompt = "Think thoroughly step by step and verify your reasoning before answering.\n\n" +
                              req.prompt;
             }
-            const bool eff_think = (no_think_override < 0) ? !no_think : (no_think_override == 0);
+            const bool eff_think =
+                (no_think_override < 0) ? !live_no_think.load(std::memory_order_relaxed)
+                                        : (no_think_override == 0);
             bool in_think = eff_think;
             bool trim_post_think = false;
             std::string think_buf;
@@ -616,7 +619,18 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
     };
 
     navisalt::HttpServer server(host, port, model_id, gen_fn, effective_key, max_seq,
-                                default_temp, top_p, top_k, max_tokens, no_think);
+                                default_temp, top_p, top_k, max_tokens, no_think,
+                                presence_penalty);
+    server.set_runtime_config_callback([&](const navisalt::RuntimeConfig& rc) {
+        live_no_think.store(rc.no_think, std::memory_order_relaxed);
+#ifdef NAVISALT_HAS_QWEN4_REAL
+        if (real_runtime) {
+            std::lock_guard<std::mutex> runtime_lock(runtime_mu);
+            real_runtime->update_runtime_config(rc.top_p, rc.top_k, rc.presence_penalty,
+                                                rc.no_think);
+        }
+#endif
+    });
 
     g_serve_stop.store(false, std::memory_order_relaxed);
     struct sigaction sa {};
@@ -694,6 +708,23 @@ int cmd_tui(int argc, char** argv) {
     if (api_key.empty()) {
         if (const char* env_key = std::getenv("NAVISALT_API_KEY")) api_key = env_key;
     }
+#ifdef NAVISALT_HAS_NCURSES
+    std::string self_exe;
+    {
+        char buf[4096];
+        const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+        if (n > 0) {
+            buf[n] = '\0';
+            self_exe = buf;
+        } else if (argc > 0 && argv[0]) {
+            self_exe = argv[0];
+        }
+    }
+    if (!self_exe.empty()) {
+        navisalt::run_navisalt_monitor(self_exe, res.preset, res.saved_path, api_key);
+        return 0;
+    }
+#endif
     std::cerr << "[navisalt] launching: "
               << navisalt::format_serve_command(res.preset, res.saved_path) << std::endl;
     if (!navisalt::is_loopback_host(res.preset.host) && !api_key.empty()) {

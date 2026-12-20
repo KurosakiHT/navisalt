@@ -38,6 +38,17 @@ struct GenerationChunk {
 using GenerateFn =
     std::function<bool(const ChatRequest& req, const std::function<bool(const GenerationChunk&)>& emit)>;
 
+struct RuntimeConfig {
+    float default_temp = 0.0f;
+    float top_p = 0.95f;
+    int top_k = 20;
+    float presence_penalty = 0.0f;
+    int max_tokens = 256;
+    bool no_think = false;
+};
+
+using RuntimeConfigFn = std::function<void(const RuntimeConfig&)>;
+
 struct ServerMetrics {
     std::atomic<uint64_t> requests_total{0};
     std::atomic<uint64_t> requests_ok{0};
@@ -55,7 +66,9 @@ public:
     HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
                std::string api_key = "", int max_tokens_limit = 2048,
                float default_temp = 0.0f, float default_top_p = 0.95f, int default_top_k = 20,
-               int default_max_tokens = 0, bool default_no_think = false);
+               int default_max_tokens = 0, bool default_no_think = false,
+               float default_presence_penalty = 0.0f);
+    void set_runtime_config_callback(RuntimeConfigFn fn);
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;
@@ -86,6 +99,7 @@ private:
     void handle_health(int fd);
     void handle_metrics(int fd);
     void handle_models(int fd);
+    void handle_runtime_config(int fd, const std::string& body);
     void handle_chat_completions(int fd, const std::string& body);
     void handle_messages(int fd, const std::string& body);
 
@@ -103,7 +117,10 @@ private:
     float default_temp_ = 0.0f;
     float default_top_p_ = 0.95f;
     int default_top_k_ = 20;
+    float default_presence_penalty_ = 0.0f;
     bool default_no_think_ = false;
+    mutable std::mutex cfg_mutex_;
+    RuntimeConfigFn runtime_cfg_fn_;
 
     std::atomic<bool> running_{false};
     int listen_fd_ = -1;

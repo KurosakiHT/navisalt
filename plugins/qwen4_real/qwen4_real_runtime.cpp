@@ -793,6 +793,14 @@ struct Qwen4RealRuntime::Impl {
 };
 Qwen4RealRuntime::Qwen4RealRuntime(const RealRunConfig &cfg) : impl(std::make_unique<Impl>(cfg)) {}
 Qwen4RealRuntime::~Qwen4RealRuntime() = default;
+void Qwen4RealRuntime::update_runtime_config(float top_p, int top_k, float presence_penalty,
+                                              bool no_think) {
+    auto &c = impl->cfg;
+    c.top_p = top_p;
+    c.top_k = top_k;
+    c.presence_penalty = presence_penalty;
+    c.no_think = no_think;
+}
 void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp, bool raw, std::string *out,
                                 RealRunStats *stats, bool stream) {
     generate(prompt, count, temp, raw, out, stats, stream, {});

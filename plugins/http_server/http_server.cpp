@@ -4,8 +4,9 @@
 #include "navisalt/hardware_probe.hpp"
 
 #include <arpa/inet.h>
-#include <cfloat>
 #include <cerrno>
+#include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -489,7 +490,8 @@ bool constant_time_equal(const std::string& a, const std::string& b) {
 HttpServer::HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
                        std::string api_key, int max_tokens_limit,
                        float default_temp, float default_top_p, int default_top_k,
-                       int default_max_tokens, bool default_no_think)
+                       int default_max_tokens, bool default_no_think,
+                       float default_presence_penalty)
     : host_(std::move(host)),
       port_(port),
       model_id_(std::move(model_id)),
@@ -503,7 +505,13 @@ HttpServer::HttpServer(std::string host, int port, std::string model_id, Generat
       default_temp_(default_temp),
       default_top_p_(default_top_p),
       default_top_k_(default_top_k),
+      default_presence_penalty_(default_presence_penalty),
       default_no_think_(default_no_think) {}
+
+void HttpServer::set_runtime_config_callback(RuntimeConfigFn fn) {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    runtime_cfg_fn_ = std::move(fn);
+}
 
 HttpServer::~HttpServer() {
     stop();
@@ -934,6 +942,14 @@ void HttpServer::handle_request(int fd, const std::string& method, const std::st
         handle_models(fd);
         return;
     }
+    if (path == "/v1/runtime/config") {
+        if (method != "POST") {
+            send_error(fd, 405, "Method Not Allowed", "method not allowed");
+            return;
+        }
+        handle_runtime_config(fd, body);
+        return;
+    }
     if (path == "/v1/chat/completions") {
         if (method != "POST") {
             send_error(fd, 405, "Method Not Allowed", "method not allowed");
@@ -959,17 +975,117 @@ void HttpServer::handle_health(int fd) {
     const ProcessMemStats mem = probe_process_mem();
     uint64_t evicted_kib = 0;
     if (!read_amd_evicted_vram_kib(&evicted_kib)) evicted_kib = 0;
-    char tbuf[160];
+    float d_temp = 0.0f, d_top_p = 0.95f, d_pres = 0.0f;
+    int d_top_k = 20, d_max_tok = 256;
+    bool d_no_think = false;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        d_temp = default_temp_;
+        d_top_p = default_top_p_;
+        d_top_k = default_top_k_;
+        d_pres = default_presence_penalty_;
+        d_max_tok = default_max_tokens_;
+        d_no_think = default_no_think_;
+    }
+    char tbuf[224];
     std::snprintf(tbuf, sizeof(tbuf),
-                  ",\"default_temp\":%.2f,\"top_p\":%.2f,\"top_k\":%d,\"max_seq\":%d,\"max_tokens\":%d,\"no_think\":%s",
-                  static_cast<double>(default_temp_), static_cast<double>(default_top_p_),
-                  default_top_k_, max_tokens_limit_, default_max_tokens_,
-                  default_no_think_ ? "true" : "false");
+                  ",\"default_temp\":%.2f,\"top_p\":%.2f,\"top_k\":%d,\"presence_penalty\":%.2f,"
+                  "\"max_seq\":%d,\"max_tokens\":%d,\"no_think\":%s",
+                  static_cast<double>(d_temp), static_cast<double>(d_top_p),
+                  d_top_k, static_cast<double>(d_pres), max_tokens_limit_, d_max_tok,
+                  d_no_think ? "true" : "false");
     std::string body = "{\"status\":\"ok\",\"model\":\"" + json_escape(model_id_) +
                        "\",\"vm_rss_kb\":" + std::to_string(mem.vm_rss_kb) +
                        ",\"vm_swap_kb\":" + std::to_string(mem.vm_swap_kb) +
                        ",\"amd_evicted_vram_kib\":" + std::to_string(evicted_kib) + tbuf + "}";
     send_response(fd, 200, "OK", "application/json", body);
+}
+
+void HttpServer::handle_runtime_config(int fd, const std::string& body) {
+    JsonValue root;
+    JsonParser parser(body);
+    if (!parser.parse(root) || root.type != JsonValue::OBJECT) {
+        send_error(fd, 400, "Bad Request", "invalid JSON runtime config");
+        return;
+    }
+    RuntimeConfig next;
+    RuntimeConfigFn cb;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        next.default_temp = default_temp_;
+        next.top_p = default_top_p_;
+        next.top_k = default_top_k_;
+        next.presence_penalty = default_presence_penalty_;
+        next.max_tokens = default_max_tokens_;
+        next.no_think = default_no_think_;
+
+        if (const JsonValue* v = root.find("default_temp")) {
+            if (v->type != JsonValue::NUMBER || !std::isfinite(v->number) ||
+                v->number < 0.0 || v->number > 2.0) {
+                send_error(fd, 400, "Bad Request", "default_temp must be in 0.0..2.0");
+                return;
+            }
+            next.default_temp = static_cast<float>(v->number);
+        }
+        if (const JsonValue* v = root.find("top_p")) {
+            if (v->type != JsonValue::NUMBER || !std::isfinite(v->number) ||
+                v->number <= 0.0 || v->number > 1.0) {
+                send_error(fd, 400, "Bad Request", "top_p must be in (0.0, 1.0]");
+                return;
+            }
+            next.top_p = static_cast<float>(v->number);
+        }
+        if (const JsonValue* v = root.find("top_k")) {
+            if (v->type != JsonValue::NUMBER || !std::isfinite(v->number) ||
+                std::floor(v->number) != v->number || v->number < 0.0 ||
+                v->number > static_cast<double>(INT_MAX)) {
+                send_error(fd, 400, "Bad Request", "top_k must be >= 0");
+                return;
+            }
+            next.top_k = static_cast<int>(v->number);
+        }
+        if (const JsonValue* v = root.find("presence_penalty")) {
+            if (v->type != JsonValue::NUMBER || !std::isfinite(v->number) ||
+                v->number < 0.0 || v->number > 2.0) {
+                send_error(fd, 400, "Bad Request", "presence_penalty must be in 0.0..2.0");
+                return;
+            }
+            next.presence_penalty = static_cast<float>(v->number);
+        }
+        if (const JsonValue* v = root.find("max_tokens")) {
+            if (v->type != JsonValue::NUMBER || !std::isfinite(v->number) ||
+                std::floor(v->number) != v->number || v->number < 1.0 ||
+                v->number > static_cast<double>(max_tokens_limit_)) {
+                send_error(fd, 400, "Bad Request", "max_tokens must be in 1..max_seq");
+                return;
+            }
+            next.max_tokens = static_cast<int>(v->number);
+        }
+        if (const JsonValue* v = root.find("no_think")) {
+            if (v->type != JsonValue::BOOL) {
+                send_error(fd, 400, "Bad Request", "no_think must be boolean");
+                return;
+            }
+            next.no_think = v->boolean;
+        }
+
+        default_temp_ = next.default_temp;
+        default_top_p_ = next.top_p;
+        default_top_k_ = next.top_k;
+        default_presence_penalty_ = next.presence_penalty;
+        default_max_tokens_ = next.max_tokens;
+        default_no_think_ = next.no_think;
+        cb = runtime_cfg_fn_;
+    }
+    if (cb) cb(next);
+    char buf[224];
+    std::snprintf(buf, sizeof(buf),
+                  "{\"status\":\"ok\",\"default_temp\":%.2f,\"top_p\":%.2f,\"top_k\":%d,"
+                  "\"presence_penalty\":%.2f,\"max_seq\":%d,\"max_tokens\":%d,\"no_think\":%s}",
+                  static_cast<double>(next.default_temp), static_cast<double>(next.top_p),
+                  next.top_k, static_cast<double>(next.presence_penalty),
+                  max_tokens_limit_, next.max_tokens, next.no_think ? "true" : "false");
+    send_response(fd, 200, "OK", "application/json", buf);
 }
 
 void HttpServer::handle_metrics(int fd) {
@@ -1011,9 +1127,15 @@ void HttpServer::handle_models(int fd) {
 }
 
 void HttpServer::handle_chat_completions(int fd, const std::string& body) {
+    int d_max_tok = 256;
+    float d_temp = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        d_max_tok = default_max_tokens_;
+        d_temp = default_temp_;
+    }
     ChatRequest req;
-    if (!parse_chat_request(body, ChatRequest::OPENAI, max_tokens_limit_, default_max_tokens_,
-                            default_temp_, req)) {
+    if (!parse_chat_request(body, ChatRequest::OPENAI, max_tokens_limit_, d_max_tok, d_temp, req)) {
         send_error(fd, 400, "Bad Request", "invalid JSON chat completion request");
         return;
     }
@@ -1106,9 +1228,16 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 }
 
 void HttpServer::handle_messages(int fd, const std::string& body) {
+    int d_max_tok = 256;
+    float d_temp = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(cfg_mutex_);
+        d_max_tok = default_max_tokens_;
+        d_temp = default_temp_;
+    }
     ChatRequest req;
-    if (!parse_chat_request(body, ChatRequest::ANTHROPIC, max_tokens_limit_, default_max_tokens_,
-                            default_temp_, req)) {
+    if (!parse_chat_request(body, ChatRequest::ANTHROPIC, max_tokens_limit_, d_max_tok, d_temp,
+                            req)) {
         send_error(fd, 400, "Bad Request", "invalid JSON messages request");
         return;
     }

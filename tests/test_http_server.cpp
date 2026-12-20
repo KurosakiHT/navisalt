@@ -585,6 +585,58 @@ int main() {
         std::printf("PASS: reasoning_content emitted separately in stream and JSON responses\n");
     }
 
+    // 16. POST /v1/runtime/config updates live settings, invokes callback, validates & authenticates.
+    {
+        bool cb_called = false;
+        navisalt::RuntimeConfig cb_cfg{};
+        navisalt::HttpServer cserver("127.0.0.1", 0, "cfg-model", gen, "cfgkey", 4096,
+                                     0.5f, 0.95f, 20, 512, false, 0.0f);
+        cserver.set_runtime_config_callback([&](const navisalt::RuntimeConfig& rc) {
+            cb_called = true;
+            cb_cfg = rc;
+        });
+        if (!cserver.start()) return fail("cfg server start failed");
+        const int cport = cserver.bound_port();
+
+        const std::string upd =
+            R"({"default_temp":0.90,"top_p":0.85,"top_k":40,"presence_penalty":0.60,"max_tokens":1024,"no_think":true})";
+        if (!raw_request(cport, post_request("/v1/runtime/config", upd), resp) ||
+            status_of(resp) != 401) {
+            cserver.stop();
+            return fail("runtime/config without API key should return 401");
+        }
+        const std::string auth_post =
+            "POST /v1/runtime/config HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Authorization: Bearer cfgkey\r\nContent-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(upd.size()) + "\r\nConnection: close\r\n\r\n" + upd;
+        if (!raw_request(cport, auth_post, resp) || status_of(resp) != 200 || !cb_called ||
+            cb_cfg.top_k != 40 || cb_cfg.max_tokens != 1024 || !cb_cfg.no_think) {
+            cserver.stop();
+            return fail("runtime/config valid update failed");
+        }
+        if (!raw_request(cport, get_request("/health"), resp) || status_of(resp) != 200 ||
+            !contains(body_of(resp), "\"default_temp\":0.90") ||
+            !contains(body_of(resp), "\"top_p\":0.85") ||
+            !contains(body_of(resp), "\"top_k\":40") ||
+            !contains(body_of(resp), "\"presence_penalty\":0.60") ||
+            !contains(body_of(resp), "\"max_tokens\":1024") ||
+            !contains(body_of(resp), "\"no_think\":true")) {
+            cserver.stop();
+            return fail("/health did not reflect runtime/config update");
+        }
+        const std::string bad = R"({"top_p":1.5})";
+        const std::string bad_post =
+            "POST /v1/runtime/config HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            "Authorization: Bearer cfgkey\r\nContent-Type: application/json\r\n"
+            "Content-Length: " + std::to_string(bad.size()) + "\r\nConnection: close\r\n\r\n" + bad;
+        if (!raw_request(cport, bad_post, resp) || status_of(resp) != 400) {
+            cserver.stop();
+            return fail("runtime/config invalid top_p should return 400");
+        }
+        cserver.stop();
+        std::printf("PASS: POST /v1/runtime/config auth, validation, callback, and /health sync\n");
+    }
+
     server.stop();
     std::printf("PASS: server stopped cleanly\n");
 
