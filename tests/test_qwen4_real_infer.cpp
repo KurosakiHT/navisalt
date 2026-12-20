@@ -398,14 +398,25 @@ int main() try {
             (stats.eviction_readable && stats.amd_evicted_vram_kib))
             return 1;
         expected = stats.generated_ids;
+        const std::string first_prompt = "<|im_start|>user\n" + question +
+            "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        const std::string followup = first_prompt + text +
+            "<|im_end|>\n<|im_start|>user\nWhich river flows through that city?<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        RealRunStats cached, cold;
+        runtime.generate(followup, 12, 0, true, nullptr, &cached, false);
+        if (cached.prefix_cached_tokens <= 0 ||
+            cached.prefix_cached_tokens != stats.prefill_tokens + stats.decode_tokens)
+            throw std::runtime_error("Failed to reuse the full verified prefix");
+        // Overwrite live KV while leaving the host checkpoints in the LRU.
+        runtime.generate("Unrelated", 1, 0, true, nullptr, nullptr, false);
+        runtime.generate(followup, 12, 0, true, nullptr, &cold, false);
+        if (cold.prefix_cached_tokens || cold.generated_ids.empty() || cold.generated_ids != cached.generated_ids)
+            throw std::runtime_error("Cached and cold greedy continuations differ");
         // Rebuild the prefix in a batch, including the first five generated
         // tokens. The continuation must agree with streaming greedy decode.
         std::string prefix = "The capital of France is", suffix;
-        runtime.generate(
-            "<|im_start|>user\nWhat is the capital of France? Answer in one short sentence.<|im_end|>\n"
-            "<|im_start|>assistant\n<think>\n\n</think>\n\n" +
-                prefix,
-            12, 0, true, &suffix, nullptr, false);
+        runtime.generate(first_prompt + prefix, 12, 0, true, &suffix, nullptr, false);
         if (prefix + suffix != text)
             throw std::runtime_error("Batched continuation differs: " + suffix);
         std::string cache;

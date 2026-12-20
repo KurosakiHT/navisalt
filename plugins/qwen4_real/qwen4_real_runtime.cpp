@@ -397,6 +397,97 @@ struct Qwen4RealRuntime::Impl {
     float *batch_logits = nullptr;
     size_t batch_floats = 0;
     bool sparse = false;
+    struct PrefixCheckpoint {
+        std::vector<int32_t> tokens;
+        bool sparse = false;
+        std::vector<float> ple_history, delta_conv, index_raw;
+        std::vector<uint16_t> delta_state;
+        uint64_t last_use = 0;
+    };
+    std::vector<PrefixCheckpoint> prefix_cache;
+    uint64_t prefix_clock = 0;
+    std::vector<int32_t> live_kv_tokens;
+    bool live_kv_sparse = false;
+
+    // KV slots and completed four-token pools stay on device. Only the
+    // unfinished block needs raw keys. The 32-row ring retains its accepted
+    // rows across verification, and rejected rows are rewritten before pooling.
+    static constexpr int raw_size = 32 * 128;
+    void transfer_prefix(PrefixCheckpoint &cp, bool restore) {
+        auto copy = [&](auto *device, auto *host, size_t count) {
+            size_t bytes = count * sizeof(*device);
+            if (restore)
+                check(hipMemcpyAsync(device, host, bytes, hipMemcpyHostToDevice, gpu.stream));
+            else
+                check(hipMemcpyAsync(host, device, bytes, hipMemcpyDeviceToHost, gpu.stream));
+        };
+        copy(ple.history, cp.ple_history.data(), 9 * H);
+        int delta = 0, index = 0;
+        for (auto &l : layers) {
+            if (l.delta.state) {
+                copy(l.delta.conv, cp.delta_conv.data() + delta * conv_size, conv_size);
+                copy(l.delta.state, cp.delta_state.data() + delta * state_size, state_size);
+                delta++;
+            } else if (sparse) {
+                copy(l.index.raw, cp.index_raw.data() + index * raw_size, raw_size);
+                index++;
+            }
+        }
+        check(hipStreamSynchronize(gpu.stream));
+    }
+
+    int restore_prefix(const std::vector<int32_t> &tokens, const std::vector<int32_t> &live) {
+        PrefixCheckpoint *best = nullptr;
+        for (auto &cp : prefix_cache) {
+            size_t n = cp.tokens.size();
+            if (n < 4 || n >= tokens.size() || n > live.size() || (best && n <= best->tokens.size()) ||
+                (mtp && n > size_t(mtp->base)) || (sparse && (!cp.sparse || !live_kv_sparse)))
+                continue;
+            if (std::equal(cp.tokens.begin(), cp.tokens.end(), tokens.begin()) &&
+                std::equal(cp.tokens.begin(), cp.tokens.end(), live.begin()))
+                best = &cp;
+        }
+        if (best) {
+            best->last_use = ++prefix_clock;
+            transfer_prefix(*best, true);
+            return int(best->tokens.size());
+        }
+        check(hipMemsetAsync(ple.history, 0, 9 * H * sizeof(float), gpu.stream));
+        for (auto &l : layers)
+            if (l.delta.state) {
+                check(hipMemsetAsync(l.delta.conv, 0, conv_size * sizeof(float), gpu.stream));
+                check(hipMemsetAsync(l.delta.state, 0, state_size * sizeof(uint16_t), gpu.stream));
+            }
+        return 0;
+    }
+
+    void save_prefix(const std::vector<int32_t> &tokens, size_t n) {
+        for (auto &cp : prefix_cache)
+            if (cp.sparse == sparse && cp.tokens.size() == n &&
+                std::equal(cp.tokens.begin(), cp.tokens.end(), tokens.begin())) {
+                cp.last_use = ++prefix_clock;
+                return;
+            }
+        auto &cp = prefix_cache.size() < 4
+                       ? prefix_cache.emplace_back()
+                       : *std::min_element(prefix_cache.begin(), prefix_cache.end(),
+                                           [](const auto &a, const auto &b) { return a.last_use < b.last_use; });
+        // Publish the token key only after every copy succeeds.
+        cp.tokens.clear();
+        cp.sparse = sparse;
+        cp.ple_history.resize(9 * H);
+        size_t delta_layers = 0;
+        for (auto &l : layers)
+            if (l.delta.state)
+                delta_layers++;
+        cp.delta_conv.resize(delta_layers * conv_size);
+        cp.delta_state.resize(delta_layers * state_size);
+        cp.index_raw.resize(sparse ? (std::size(layers) - delta_layers) * raw_size : 0);
+        transfer_prefix(cp, false);
+        cp.tokens.assign(tokens.begin(), tokens.begin() + n);
+        cp.last_use = ++prefix_clock;
+    }
+
     int resident = 0;
     int kv_cap = 0;
     bool kv_pinned = false;
@@ -1105,6 +1196,9 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
                                 const std::function<bool(const std::string &)> &on_piece,
                                 int no_think_override) {
     auto &r = *impl;
+    // Leave no reusable KV on exceptions or interrupted streaming.
+    std::vector<int32_t> previous_kv;
+    previous_kv.swap(r.live_kv_tokens);
     require(count > 0 && temp >= 0 && std::isfinite(temp), "Invalid generation parameters");
     require(r.cfg.top_p >= 0.f && r.cfg.top_p <= 1.f && r.cfg.top_k >= 0, "Invalid top_p/top_k");
     if (r.cfg.seed != 0)
@@ -1123,15 +1217,6 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         out->clear();
     int end = r.tokenizer.token_to_id.at("<|im_end|>"), eot = r.tokenizer.token_to_id.at("<|endoftext|>");
     r.sparse = tokens.size() + count - 1 > 2048;
-    r.ensure_kv_capacity(std::min<int>(static_cast<int>(tokens.size()) + count, r.cfg.max_seq), 0);
-    check(hipMemsetAsync(r.ple.history, 0, 9 * H * sizeof(float), r.gpu.stream));
-    for (int i = 0; i < 40; i++) {
-        auto &l = r.layers[i];
-        if (!r.m.layers[i].is_full_attn) {
-            check(hipMemsetAsync(l.delta.conv, 0, 3 * H * sizeof(float), r.gpu.stream));
-            check(hipMemsetAsync(l.delta.state, 0, 32 * 128 * 128 * sizeof(uint16_t), r.gpu.stream));
-        }
-    }
     r.scores.resize(r.sign ? 1024 : (temp > 0 ? V : 0));
     RealRunStats s;
     s.vram_experts_per_layer = r.resident;
@@ -1147,18 +1232,29 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         r.mtp->base = std::max(0, s.prefill_tokens - 64) / 4 * 4;
         r.mtp->ensure_kv_capacity(s.prefill_tokens - r.mtp->base + count + 4);
     }
-    for (int i = 0; i < s.prefill_tokens; i += Impl::B) {
-        int n = std::min(Impl::B, s.prefill_tokens - i);
+    s.prefix_cached_tokens = r.restore_prefix(tokens, previous_kv);
+    r.ensure_kv_capacity(std::min<int>(static_cast<int>(tokens.size()) + count, r.cfg.max_seq),
+                         s.prefix_cached_tokens);
+    const int save_at = (r.mtp ? r.mtp->base : prompt_len - 1) / Impl::B * Impl::B;
+    int last = 0;
+    for (int i = s.prefix_cached_tokens; i < prompt_len;) {
+        // Resume on the cold batch boundaries, including the switch to sparse attention at 2048.
+        int n = std::min(Impl::B - i % Impl::B, prompt_len - i);
         r.step(tokens.data(), i, n, false, false);
         if (r.mtp && i + n > r.mtp->base)
             r.prime_pairs(tokens.data(), i, std::min(n, s.prefill_tokens - i - 1));
+        i += n;
+        last = n - 1;
+        if (i == save_at)
+            r.save_prefix(tokens, i);
     }
-    int last = (s.prefill_tokens - 1) % Impl::B;
     int next = r.predict(temp, last, false);
     s.prefill_ms = elapsed(start);
     s.prefill_tok_s = 1000 * s.prefill_tokens / s.prefill_ms;
-    if (stats)
+    if (stats) {
         stats->prefill_tokens = s.prefill_tokens;
+        stats->prefix_cached_tokens = s.prefix_cached_tokens;
+    }
     auto stop = [&](int id) { return id == end || id == eot || id == r.tokenizer.eos_id; };
     auto emit = [&](int id) {
         if (stats)
@@ -1260,6 +1356,10 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         if (aborted)
             break;
     }
+    // The final prediction has not been stepped. tokens contains only
+    // verified input rows, with any rejected suffix already rolled back.
+    if (!aborted && tokens.size() >= 16)
+        r.save_prefix(tokens, tokens.size());
     auto &t = controller.telemetry;
     s.spec_steps = t.total_steps;
     s.mean_accept_len = t.tokens_per_step();
@@ -1290,5 +1390,9 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     }
     if (stats)
         *stats = std::move(s);
+    if (!aborted) {
+        r.live_kv_tokens = std::move(tokens);
+        r.live_kv_sparse = r.sparse;
+    }
 }
 } // namespace navisalt::qwen4
