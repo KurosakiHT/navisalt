@@ -637,8 +637,47 @@ struct Qwen4RealRuntime::Impl {
         }
         return result;
     }
+    std::vector<spec::SamplingDistribution> predict_distributions(int n, float temp) {
+        std::vector<spec::SamplingDistribution> result;
+        result.reserve(static_cast<std::size_t>(n));
+        if (sign) {
+            std::array<int32_t, 1024> token_ids{};
+            for (int i = 0; i < n; i++) {
+                check(navisalt_a2_mix(gpu.ctx, head, residual + i * H, gpu.x, nullptr, m.rms_eps, 1));
+                check(navisalt_hip_a2_sync(gpu.ctx));
+                uint32_t selected[1024];
+                check(navisalt_lm_head_sieve_q8_0_async(gpu.fused, gpu.x, sign, lm, candidates,
+                                                        gpu.y, ids, gpu.y + 1024, V, D, 1024));
+                check(navisalt_hip_memcpy_d2h(gpu.fused, selected, candidates, sizeof selected));
+                check(navisalt_hip_memcpy_d2h(gpu.fused, scores.data(), gpu.y,
+                                              1024 * sizeof(float)));
+                if (i + 1 == n)
+                    check(hipEventRecord(gpu.events.back(), gpu.stream));
+                check(navisalt_hip_a2_sync(gpu.ctx));
+                for (int j = 0; j < 1024; j++)
+                    token_ids[j] = static_cast<int32_t>(selected[j]);
+                auto dist = spec::build_sampling_distribution(scores.data(), 1024, token_ids.data(),
+                                                              temp, cfg.top_k, cfg.top_p);
+                require(!dist.empty(), "Empty sampling distribution");
+                result.push_back(std::move(dist));
+            }
+        } else {
+            check(navisalt_a2_mix(gpu.ctx, head, residual, gpu.x, nullptr, m.rms_eps, n));
+            for (int i = 0; i < n; i++) {
+                check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, gpu.x + i * D, gpu.y, V, D));
+                if (i + 1 == n)
+                    check(hipEventRecord(gpu.events.back(), gpu.stream));
+                check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), gpu.y, V * sizeof(float)));
+                auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
+                                                              cfg.top_k, cfg.top_p);
+                require(!dist.empty(), "Empty sampling distribution");
+                result.push_back(std::move(dist));
+            }
+        }
+        return result;
+    }
     std::vector<float> scores;
-    std::mt19937 rng{std::random_device{}()};
+    std::mt19937_64 rng{std::random_device{}()};
     int predict(float temp, int last, bool profile) {
         // output_hc_norm is part of the final mixer, not a second output RMSNorm.
         check(navisalt_a2_mix(gpu.ctx, head, residual + last * H, gpu.x, nullptr, m.rms_eps, 1));
@@ -666,45 +705,25 @@ struct Qwen4RealRuntime::Impl {
             }
             check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), gpu.y, V * sizeof(float)));
         }
+        if (temp > 0) {
+            if (sign) {
+                std::array<int32_t, 1024> token_ids{};
+                for (int i = 0; i < 1024; i++)
+                    token_ids[i] = static_cast<int32_t>(selected[i]);
+                auto dist = spec::build_sampling_distribution(scores.data(), 1024, token_ids.data(),
+                                                              temp, cfg.top_k, cfg.top_p);
+                require(!dist.empty(), "Empty sampling distribution");
+                return spec::sample_distribution(dist, rng);
+            }
+            auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
+                                                          cfg.top_k, cfg.top_p);
+            require(!dist.empty(), "Empty sampling distribution");
+            return spec::sample_distribution(dist, rng);
+        }
         auto best = std::max_element(scores.begin(), scores.end());
         float peak = *best;
         require(std::isfinite(peak), "Nonfinite logits");
         int id = best - scores.begin();
-        if (temp > 0) {
-            std::vector<int> idx(scores.size());
-            std::iota(idx.begin(), idx.end(), 0);
-            int k = int(idx.size());
-            if (cfg.top_k > 0 && cfg.top_k < k)
-                k = cfg.top_k;
-            if (k < int(idx.size()))
-                std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
-                                  [&](int a, int b) { return scores[a] > scores[b]; });
-            else
-                std::sort(idx.begin(), idx.end(), [&](int a, int b) { return scores[a] > scores[b]; });
-            idx.resize(k);
-            std::vector<float> probs(k);
-            double sum = 0;
-            for (int i = 0; i < k; i++) {
-                float p = std::exp((scores[idx[i]] - peak) / temp);
-                probs[i] = p;
-                sum += p;
-            }
-            if (cfg.top_p > 0.f && cfg.top_p < 1.f && sum > 0) {
-                double cum = 0;
-                int keep = k;
-                for (int i = 0; i < k; i++) {
-                    cum += probs[i] / sum;
-                    if (cum >= double(cfg.top_p)) {
-                        keep = i + 1;
-                        break;
-                    }
-                }
-                probs.resize(keep);
-                idx.resize(keep);
-            }
-            int pick = std::discrete_distribution<int>(probs.begin(), probs.end())(rng);
-            id = idx[pick];
-        }
         return sign ? int(selected[id]) : id;
     }
 };
@@ -715,9 +734,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     auto &r = *impl;
     require(count > 0 && temp >= 0 && std::isfinite(temp), "Invalid generation parameters");
     require(r.cfg.top_p >= 0.f && r.cfg.top_p <= 1.f && r.cfg.top_k >= 0, "Invalid top_p/top_k");
-    if (r.cfg.seed != 0)
-        r.rng.seed(static_cast<uint32_t>(r.cfg.seed ^ (r.cfg.seed >> 32)));
-    require(r.cfg.spec_mode == SpecMode::NONE || temp == 0, "Speculation requires greedy decoding");
+    r.rng.seed(r.cfg.seed);
     auto tokens =
         r.tokenizer.encode(raw ? prompt
                                : "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n" +
@@ -797,10 +814,21 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         tokens.insert(tokens.end(), draft.tokens, draft.tokens + draft.count);
         auto verify = Clock::now();
         r.step(tokens.data(), pos, n, true);
-        auto target = r.predict_batch(n, temp);
+        std::array<int32_t, Impl::B> target{};
+        std::vector<spec::SamplingDistribution> target_dist;
+        if (temp > 0)
+            target_dist = r.predict_distributions(n, temp);
+        else
+            target = r.predict_batch(n, temp);
         r.timings(s);
         int accepted = 0;
-        spec::verify_greedy(draft.tokens, draft.count, target.data(), n, nullptr, &accepted);
+        if (temp > 0) {
+            spec::verify_deterministic_batch(draft.tokens, draft.count, target_dist.data(),
+                                             int(target_dist.size()), r.rng, target.data(),
+                                             &accepted);
+        } else {
+            spec::verify_greedy(draft.tokens, draft.count, target.data(), n, nullptr, &accepted);
+        }
         for (int j = 0; j < accepted; j++)
             if (stop(target[j])) {
                 accepted = j;
