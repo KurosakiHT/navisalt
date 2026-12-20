@@ -24,10 +24,15 @@ struct Workspace {
     float *sparse() { return gu + ScoresOffset; }
     float *sparse_q() { return gu + QueryOffset; }
 };
+struct TopKWorkspace {
+    float vals[256 * 64];
+    int32_t ids[256 * 64];
+};
 struct NavisaltHipA2Ctx {
     hipStream_t stream{};
     hipEvent_t start{}, end{};
     Workspace *w{};
+    TopKWorkspace *topk{};
 };
 #define TRY(expr)                                                                                            \
     do {                                                                                                     \
@@ -43,6 +48,8 @@ void navisalt_hip_a2_destroy(Ctx *c) {
         (void)hipStreamSynchronize(c->stream);
     if (c->w)
         (void)hipFree(c->w);
+    if (c->topk)
+        (void)hipFree(c->topk);
     if (c->start)
         (void)hipEventDestroy(c->start);
     if (c->end)
@@ -65,6 +72,8 @@ int navisalt_hip_a2_create(Ctx **out) {
         err = hipEventCreate(&c->end);
     if (!err)
         err = hipMalloc(&c->w, sizeof(Workspace));
+    if (!err)
+        err = hipMalloc(&c->topk, sizeof(TopKWorkspace));
     if (err)
         navisalt_hip_a2_destroy(c);
     else
@@ -1468,6 +1477,153 @@ template <bool final> __global__ void best_token(const float *x, int *partial, i
             partial[b] = winner < 248320 ? winner : b * 256;
     }
 }
+constexpr int kTopkMaxK = 64;
+constexpr int kTopkMaxBlocks = 256;
+constexpr int kTopkVocabPerBlock = 4096;
+constexpr int kTopkThreads = 256;
+__device__ inline bool topk_better(float av, int ai, float bv, int bi) {
+    const bool an = av != av, bn = bv != bv;
+    if (an != bn)
+        return !an;
+    if (!an && av != bv)
+        return av > bv;
+    return ai < bi;
+}
+__global__ void penalty_apply(float *logits, int vocab, const int32_t *ids, int n, float penalty) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    const int32_t id = ids[i];
+    if (id >= 0 && id < vocab)
+        logits[id] -= penalty;
+}
+__global__ void topk_stage1(const float *logits, int vocab, int k, TopKWorkspace *ws) {
+    __shared__ float sval[kTopkThreads];
+    __shared__ int sid[kTopkThreads];
+    __shared__ int svalid[kTopkThreads];
+    __shared__ float last_val;
+    __shared__ int last_id;
+    __shared__ int has_last;
+    __shared__ int round_ok;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        has_last = 0;
+        last_val = 0.0f;
+        last_id = 0;
+    }
+    __syncthreads();
+    const int base = blockIdx.x * kTopkMaxK;
+    for (int r = 0; r < k; ++r) {
+        const int hl = has_last;
+        const float lv = last_val;
+        const int li = last_id;
+        float best_v = 0.0f;
+        int best_i = 0;
+        bool found = false;
+        for (int i = blockIdx.x * blockDim.x + tid; i < vocab; i += gridDim.x * blockDim.x) {
+            const float v = logits[i];
+            if (hl && !topk_better(lv, li, v, i))
+                continue;
+            if (!found || topk_better(v, i, best_v, best_i)) {
+                found = true;
+                best_v = v;
+                best_i = i;
+            }
+        }
+        sval[tid] = best_v;
+        sid[tid] = best_i;
+        svalid[tid] = found ? 1 : 0;
+        __syncthreads();
+        for (int s = kTopkThreads / 2; s > 0; s >>= 1) {
+            if (tid < s && svalid[tid + s] &&
+                (!svalid[tid] || topk_better(sval[tid + s], sid[tid + s], sval[tid], sid[tid]))) {
+                sval[tid] = sval[tid + s];
+                sid[tid] = sid[tid + s];
+                svalid[tid] = 1;
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            if (svalid[0]) {
+                ws->vals[base + r] = sval[0];
+                ws->ids[base + r] = sid[0];
+                last_val = sval[0];
+                last_id = sid[0];
+                has_last = 1;
+                round_ok = 1;
+            } else {
+                ws->vals[base + r] = -INFINITY;
+                ws->ids[base + r] = -1;
+                round_ok = 0;
+            }
+        }
+        __syncthreads();
+        if (!round_ok) {
+            for (int rr = r + 1 + tid; rr < k; rr += blockDim.x) {
+                ws->vals[base + rr] = -INFINITY;
+                ws->ids[base + rr] = -1;
+            }
+            break;
+        }
+    }
+}
+__global__ void topk_stage2(const TopKWorkspace *ws, int blocks, int k, int32_t *out_ids,
+                            float *out_vals) {
+    __shared__ float sval[kTopkThreads];
+    __shared__ int sid[kTopkThreads];
+    __shared__ int svalid[kTopkThreads];
+    __shared__ int ssrc[kTopkThreads];
+    const int tid = threadIdx.x;
+    int ptr = 0;
+    bool active = false;
+    float cv = 0.0f;
+    int ci = 0;
+    auto load = [&]() {
+        active = false;
+        if (tid >= blocks)
+            return;
+        const int off = tid * kTopkMaxK;
+        while (ptr < k && ws->ids[off + ptr] < 0)
+            ++ptr;
+        if (ptr < k) {
+            active = true;
+            cv = ws->vals[off + ptr];
+            ci = ws->ids[off + ptr];
+        }
+    };
+    load();
+    for (int r = 0; r < k; ++r) {
+        sval[tid] = cv;
+        sid[tid] = ci;
+        svalid[tid] = active ? 1 : 0;
+        ssrc[tid] = tid;
+        __syncthreads();
+        for (int s = kTopkThreads / 2; s > 0; s >>= 1) {
+            if (tid < s && svalid[tid + s] &&
+                (!svalid[tid] || topk_better(sval[tid + s], sid[tid + s], sval[tid], sid[tid]))) {
+                sval[tid] = sval[tid + s];
+                sid[tid] = sid[tid + s];
+                ssrc[tid] = ssrc[tid + s];
+                svalid[tid] = 1;
+            }
+            __syncthreads();
+        }
+        const int win = ssrc[0];
+        const bool ok = svalid[0] != 0;
+        const float wv = sval[0];
+        const int wi = sid[0];
+        if (tid == 0) {
+            out_ids[r] = ok ? wi : -1;
+            out_vals[r] = ok ? wv : -INFINITY;
+        }
+        __syncthreads();
+        if (ok && win == tid) {
+            ++ptr;
+            load();
+        }
+        __syncthreads();
+    }
+}
 } // namespace
 int navisalt_a2_delta(Ctx *c, A2Delta l, const float *mixed, float *p, float *out, float eps, int n) {
     if (!c || n < 1 || n > NAVISALT_A2_BATCH)
@@ -1501,6 +1657,27 @@ int navisalt_a2_argmax(Ctx *c, const float *scores, int *token) {
         return hipErrorInvalidValue;
     best_token<false><<<256, 256, 0, c->stream>>>(scores, c->w->ids, token);
     best_token<true><<<1, 256, 0, c->stream>>>(scores, c->w->ids, token);
+    return hipGetLastError();
+}
+int navisalt_a2_penalty_topk_async(Ctx *c, float *logits, int vocab, const int32_t *d_penalty_ids,
+                                   int n_penalty, float penalty, int k, int32_t *d_out_ids,
+                                   float *d_out_vals) {
+    if (!c || !logits || !d_out_ids || !d_out_vals || vocab <= 0 || k < 1 || k > kTopkMaxK ||
+        n_penalty < 0 || (n_penalty > 0 && penalty > 0.0f && !d_penalty_ids))
+        return hipErrorInvalidValue;
+    auto s = c->stream;
+    if (n_penalty > 0 && penalty > 0.0f) {
+        const int penalty_blocks = (n_penalty + kTopkThreads - 1) / kTopkThreads;
+        penalty_apply<<<penalty_blocks, kTopkThreads, 0, s>>>(logits, vocab, d_penalty_ids, n_penalty,
+                                                              penalty);
+    }
+    int blocks = (vocab + kTopkVocabPerBlock - 1) / kTopkVocabPerBlock;
+    if (blocks < 1)
+        blocks = 1;
+    if (blocks > kTopkMaxBlocks)
+        blocks = kTopkMaxBlocks;
+    topk_stage1<<<blocks, kTopkThreads, 0, s>>>(logits, vocab, k, c->topk);
+    topk_stage2<<<1, kTopkThreads, 0, s>>>(c->topk, blocks, k, d_out_ids, d_out_vals);
     return hipGetLastError();
 }
 

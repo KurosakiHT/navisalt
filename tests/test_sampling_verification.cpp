@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -30,6 +31,56 @@ double sum_probs(const SamplingDistribution& d) {
     double sum = 0.0;
     for (double p : d.probs) sum += p;
     return sum;
+}
+
+SamplingDistribution reference_full_sort(const float* logits, int logits_count,
+                                         const int32_t* token_ids, float temp, int top_k,
+                                         float top_p) {
+    SamplingDistribution dist;
+    if (!logits || logits_count <= 0 || !(temp > 0.f) || !std::isfinite(temp)) return dist;
+    const float peak = *std::max_element(logits, logits + logits_count);
+    if (!std::isfinite(peak)) return dist;
+    std::vector<int> idx(static_cast<std::size_t>(logits_count));
+    std::iota(idx.begin(), idx.end(), 0);
+    int k = logits_count;
+    if (top_k > 0 && top_k < k) k = top_k;
+    if (k < 1) return dist;
+    std::sort(idx.begin(), idx.end(), [&](int a, int b) {
+        if (logits[a] != logits[b]) return logits[a] > logits[b];
+        return a < b;
+    });
+    idx.resize(static_cast<std::size_t>(k));
+    std::vector<float> weights(static_cast<std::size_t>(k));
+    double sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+        const float p = std::exp((logits[idx[static_cast<std::size_t>(i)]] - peak) / temp);
+        weights[static_cast<std::size_t>(i)] = p;
+        sum += static_cast<double>(p);
+    }
+    if (!(sum > 0.0)) return dist;
+    int keep = k;
+    if (top_p > 0.f && top_p < 1.f) {
+        double cum = 0.0;
+        for (int i = 0; i < k; ++i) {
+            cum += static_cast<double>(weights[static_cast<std::size_t>(i)]) / sum;
+            if (cum >= static_cast<double>(top_p)) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    double kept_sum = 0.0;
+    for (int i = 0; i < keep; ++i)
+        kept_sum += static_cast<double>(weights[static_cast<std::size_t>(i)]);
+    if (!(kept_sum > 0.0)) return dist;
+    for (int i = 0; i < keep; ++i) {
+        const float w = weights[static_cast<std::size_t>(i)];
+        if (!(w > 0.f) || !std::isfinite(w)) continue;
+        const int index = idx[static_cast<std::size_t>(i)];
+        dist.tokens.push_back(token_ids ? token_ids[index] : static_cast<int32_t>(index));
+        dist.probs.push_back(static_cast<double>(w) / kept_sum);
+    }
+    return dist;
 }
 
 void test_distribution_builder() {
@@ -386,6 +437,35 @@ void test_batch_stochastic_frequencies() {
     }
 }
 
+void test_heap_topk_parity() {
+    constexpr int N = 1024;
+    std::vector<float> logits(static_cast<std::size_t>(N));
+    for (int i = 0; i < N; ++i)
+        logits[static_cast<std::size_t>(i)] =
+            static_cast<float>((i * 37 + 11) % 41) * 0.125f - 2.5f;
+    logits[3] = 4.0f;
+    logits[500] = 4.0f;
+    logits[900] = 4.0f;
+    logits[77] = 3.75f;
+    logits[600] = 3.75f;
+    const int32_t history[] = {3, 500, 900, 5, 5, 17, 42, 77, -1, 600, 1000, 2000};
+    apply_presence_penalty(logits.data(), N, nullptr, history, 12, 0.4f);
+    auto got = build_sampling_distribution(logits.data(), N, nullptr, 1.0f, 20, 0.95f);
+    auto want = reference_full_sort(logits.data(), N, nullptr, 1.0f, 20, 0.95f);
+    expect(!got.empty() && !want.empty(), "heap top-k produces nonempty distribution");
+    expect(got.tokens == want.tokens, "heap top-k matches full-sort token order");
+    expect(got.probs.size() == want.probs.size(), "heap top-k matches full-sort support size");
+    bool probs_match = got.probs.size() == want.probs.size();
+    for (std::size_t i = 0; probs_match && i < got.probs.size(); ++i)
+        if (std::abs(got.probs[i] - want.probs[i]) > 1e-12) probs_match = false;
+    expect(probs_match, "heap top-k matches full-sort probabilities");
+
+    const float tie_logits[] = {1.f, 2.f, 2.f, 2.f, 0.f};
+    auto tie = build_sampling_distribution(tie_logits, 5, nullptr, 1.f, 2, 1.f);
+    expect(tie.tokens.size() == 2 && tie.tokens[0] == 1 && tie.tokens[1] == 2,
+           "heap top-k breaks logit ties by smaller index");
+}
+
 void test_presence_penalty() {
     float logits[] = {2.f, 1.f, 0.f};
     const int32_t history[] = {0, 0, 2};
@@ -421,6 +501,7 @@ void test_presence_penalty() {
 
 int main() {
     test_distribution_builder();
+    test_heap_topk_parity();
     test_presence_penalty();
     test_rejection_distribution();
     test_batch_verification();

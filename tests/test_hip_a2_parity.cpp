@@ -1,4 +1,5 @@
 #include "hip_a2_api.h"
+#include "../plugins/speculation/mtp_speculator.hpp"
 #include "tiered_cache.hpp"
 #include <algorithm>
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <hip/hip_runtime_api.h>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -51,6 +53,9 @@ struct Device {
 #undef API
     using MoeFn = int (*)(NavisaltHipA2Ctx *, A2Experts, const float *, float *, const float *, uint64_t, int);
     MoeFn fn_a2_moe = load<MoeFn>("navisalt_a2_moe");
+    using PenaltyTopKFn = int (*)(NavisaltHipA2Ctx *, float *, int, const int32_t *, int, float, int,
+                                  int32_t *, float *);
+    PenaltyTopKFn fn_penalty_topk = load<PenaltyTopKFn>("navisalt_a2_penalty_topk_async");
     NavisaltHipA2Ctx *c{};
     std::vector<void *> buffers;
     Device() { check(fn_create(&c)); }
@@ -367,6 +372,63 @@ void cold_moe(Device &d) {
     check(d.fn_sync(d.c));
     (void)hipHostFree(cold_host);
 }
+void penalty_topk(Device &d) {
+    constexpr int V = 248320, K = 20;
+    std::mt19937 rng(0x70B7);
+    std::uniform_real_distribution<float> dist(-3.f, 3.f);
+    std::vector<float> base(V);
+    for (float &v : base)
+        v = dist(rng);
+    for (int i = 0; i < 512; ++i)
+        base[static_cast<size_t>(i * 37) % V] = 4.0f;
+    for (int i = 0; i < 256; ++i)
+        base[static_cast<size_t>(i * 101 + 7) % V] = 4.0f;
+    base[0] = 4.0f;
+    base[1] = 3.5f;
+    base[2] = 3.5f;
+    base[123] = -INFINITY;
+    base[50] = NAN;
+    base[248000] = 4.0f;
+    const int32_t penalty_ids[] = {0, 1, 2, 123, 248000, 12345, 200000, 248319};
+    const int32_t history[] = {0, 1, 1, 2, 123, 248000, 12345, 200000, 248319, -5, V + 7};
+    const float penalty = 0.75f;
+    std::vector<float> ref = base;
+    navisalt::spec::apply_presence_penalty(ref.data(), V, nullptr, history, 11, penalty);
+    std::vector<int> order(V);
+    std::iota(order.begin(), order.end(), 0);
+    std::partial_sort(order.begin(), order.begin() + K, order.end(), [&](int a, int b) {
+        const bool an = std::isnan(ref[static_cast<size_t>(a)]);
+        const bool bn = std::isnan(ref[static_cast<size_t>(b)]);
+        if (an != bn) return !an;
+        if (!an && ref[static_cast<size_t>(a)] != ref[static_cast<size_t>(b)])
+            return ref[static_cast<size_t>(a)] > ref[static_cast<size_t>(b)];
+        return a < b;
+    });
+    auto d_logits = d.upload(base.data(), V);
+    auto d_penalty = d.upload(penalty_ids, sizeof(penalty_ids) / sizeof(penalty_ids[0]));
+    auto d_ids = d.upload<int32_t>(nullptr, K);
+    auto d_vals = d.upload<float>(nullptr, K);
+    require(d.fn_penalty_topk(d.c, d_logits, 0, d_penalty, 8, penalty, K, d_ids, d_vals) != 0,
+            "penalty top-k accepted zero vocab");
+    require(d.fn_penalty_topk(d.c, d_logits, V, d_penalty, 8, penalty, 0, d_ids, d_vals) != 0,
+            "penalty top-k accepted k=0");
+    require(d.fn_penalty_topk(d.c, d_logits, V, d_penalty, 8, penalty, 65, d_ids, d_vals) != 0,
+            "penalty top-k accepted k=65");
+    check(d.fn_penalty_topk(d.c, d_logits, V, d_penalty, 8, penalty, K, d_ids, d_vals));
+    std::vector<int32_t> got_ids(K);
+    std::vector<float> got_vals(K);
+    check(d.fn_d2h(d.c, got_ids.data(), d_ids, K * sizeof(int32_t)));
+    check(d.fn_d2h(d.c, got_vals.data(), d_vals, K * sizeof(float)));
+    for (int i = 0; i < K; ++i) {
+        const size_t idx = static_cast<size_t>(order[static_cast<size_t>(i)]);
+        require(got_ids[static_cast<size_t>(i)] == order[static_cast<size_t>(i)],
+                "penalty top-k id mismatch at " + std::to_string(i));
+        require(got_vals[static_cast<size_t>(i)] == ref[idx] ||
+                    std::abs(got_vals[static_cast<size_t>(i)] - ref[idx]) < 1e-5f,
+                "penalty top-k value mismatch at " + std::to_string(i));
+    }
+    printf("penalty top-k parity V=%d K=%d\n", V, K);
+}
 void memory() {
     long rss = -1, swap = -1, evicted = -1;
     std::string line;
@@ -408,6 +470,7 @@ int main() try {
         throw std::runtime_error(err);
     std::ifstream file(path, std::ios::binary);
     Device d;
+    penalty_topk(d);
     q8_batch(d);
     cold_moe(d);
     Vec x(8192);

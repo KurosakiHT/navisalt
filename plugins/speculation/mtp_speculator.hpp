@@ -185,16 +185,11 @@ inline void apply_presence_penalty(float* logits, int logits_count,
         return;
     if (window <= 0) window = history_len;
     const int start = history_len > window ? history_len - window : 0;
-    std::vector<int32_t> seen;
-    seen.reserve(static_cast<std::size_t>(history_len - start));
-    for (int i = history_len - 1; i >= start; --i) {
-        const int32_t token = history[i];
-        if (token < 0) continue;
-        if (std::find(seen.begin(), seen.end(), token) != seen.end()) continue;
-        seen.push_back(token);
+    const int span = history_len - start;
+    auto apply = [&](int32_t token) {
         if (!token_ids) {
             if (token < logits_count) logits[token] -= penalty;
-            continue;
+            return;
         }
         for (int j = 0; j < logits_count; ++j) {
             if (token_ids[j] == token) {
@@ -202,6 +197,34 @@ inline void apply_presence_penalty(float* logits, int logits_count,
                 break;
             }
         }
+    };
+    if (span <= 256) {
+        int32_t seen[256];
+        int seen_count = 0;
+        for (int i = history_len - 1; i >= start; --i) {
+            const int32_t token = history[i];
+            if (token < 0) continue;
+            bool duplicate = false;
+            for (int j = 0; j < seen_count; ++j) {
+                if (seen[j] == token) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+            seen[seen_count++] = token;
+            apply(token);
+        }
+        return;
+    }
+    std::vector<int32_t> seen;
+    seen.reserve(static_cast<std::size_t>(span));
+    for (int i = history_len - 1; i >= start; --i) {
+        const int32_t token = history[i];
+        if (token < 0) continue;
+        if (std::find(seen.begin(), seen.end(), token) != seen.end()) continue;
+        seen.push_back(token);
+        apply(token);
     }
 }
 
@@ -227,6 +250,61 @@ inline SamplingDistribution build_sampling_distribution(
     if (!logits || logits_count <= 0 || !(temp > 0.f) || !std::isfinite(temp)) return dist;
     const float peak = *std::max_element(logits, logits + logits_count);
     if (!std::isfinite(peak)) return dist;
+    if (top_k > 0 && top_k <= 256) {
+        struct Candidate {
+            float logit;
+            int idx;
+        };
+        auto better = [](const Candidate& a, const Candidate& b) {
+            return a.logit > b.logit || (a.logit == b.logit && a.idx < b.idx);
+        };
+        const int k = top_k < logits_count ? top_k : logits_count;
+        Candidate heap[256];
+        int heap_count = 0;
+        for (int i = 0; i < logits_count; ++i) {
+            const Candidate c{logits[i], i};
+            if (heap_count < k) {
+                heap[heap_count++] = c;
+                std::push_heap(heap, heap + heap_count, better);
+            } else if (better(c, heap[0])) {
+                std::pop_heap(heap, heap + heap_count, better);
+                heap[heap_count - 1] = c;
+                std::push_heap(heap, heap + heap_count, better);
+            }
+        }
+        std::sort(heap, heap + heap_count, better);
+        float weights[256];
+        double sum = 0.0;
+        for (int i = 0; i < heap_count; ++i) {
+            const float p = std::exp((heap[i].logit - peak) / temp);
+            weights[i] = p;
+            sum += static_cast<double>(p);
+        }
+        if (!(sum > 0.0)) return dist;
+        int keep = heap_count;
+        if (top_p > 0.f && top_p < 1.f) {
+            double cum = 0.0;
+            for (int i = 0; i < heap_count; ++i) {
+                cum += static_cast<double>(weights[i]) / sum;
+                if (cum >= static_cast<double>(top_p)) {
+                    keep = i + 1;
+                    break;
+                }
+            }
+        }
+        double kept_sum = 0.0;
+        for (int i = 0; i < keep; ++i)
+            kept_sum += static_cast<double>(weights[i]);
+        if (!(kept_sum > 0.0)) return dist;
+        for (int i = 0; i < keep; ++i) {
+            const float w = weights[i];
+            if (!(w > 0.f) || !std::isfinite(w)) continue;
+            const int index = heap[i].idx;
+            dist.tokens.push_back(token_ids ? token_ids[index] : static_cast<int32_t>(index));
+            dist.probs.push_back(static_cast<double>(w) / kept_sum);
+        }
+        return dist;
+    }
     std::vector<int> idx(static_cast<std::size_t>(logits_count));
     std::iota(idx.begin(), idx.end(), 0);
     int k = logits_count;

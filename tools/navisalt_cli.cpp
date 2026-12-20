@@ -572,9 +572,12 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                                         : (show_ms > 0.0 ? (1000.0 * completion_tok / show_ms) : 0.0);
             std::cerr << std::fixed << std::setprecision(1)
                       << "[navisalt] req#" << req_id << (aborted ? " aborted" : " done")
-                      << ": prompt=" << prompt_tok << " gen=" << completion_tok << " tok ("
-                      << show_tps << " tok/s, " << show_ms << " ms)"
-                      << std::defaultfloat << std::endl;
+                      << ": prefill=" << prompt_tok << " (" << stats.prefill_tok_s
+                      << " tok/s, " << stats.prefill_ms << " ms) gen=" << completion_tok
+                      << " (" << show_tps << " tok/s, " << show_ms << " ms) [vram_exp="
+                      << stats.vram_experts_per_layer << "/256, accept="
+                      << stats.mean_accept_len << ", mtp=" << stats.mtp_ms << "ms, verify="
+                      << stats.verify_ms << "ms]" << std::defaultfloat << std::endl;
             return ok;
         }
 #endif

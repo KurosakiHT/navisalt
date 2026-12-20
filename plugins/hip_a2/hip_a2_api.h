@@ -34,6 +34,12 @@ int navisalt_hip_a2_moe_topk_async(NavisaltHipA2Ctx *ctx, const float *d_x, cons
 // GGML Q8_0 rows of 34-byte blocks per 32 columns.
 int navisalt_hip_a2_q8_0_gemv_async(NavisaltHipA2Ctx *ctx, const void *d_mat, const float *d_x, float *d_y,
                                     int rows, int cols);
+// Subtracts penalty once per listed token id (deduplicated, in range), then
+// writes sorted top-k logits/ids (k 1..64, higher logit then smaller id).
+int navisalt_a2_penalty_topk_async(NavisaltHipA2Ctx *ctx, float *logits, int vocab,
+                                   const int32_t *d_penalty_ids, int n_penalty,
+                                   float penalty, int k, int32_t *d_out_ids,
+                                   float *d_out_vals);
 // Fused n-row Q8_0 GEMV. x is [n,cols], y is [n,rows]; each weight row is read once.
 int navisalt_hip_a2_q8_0_gemv_batch_async(NavisaltHipA2Ctx *ctx, const void *d_mat, const float *d_x,
                                           float *d_y, int rows, int cols, int n);

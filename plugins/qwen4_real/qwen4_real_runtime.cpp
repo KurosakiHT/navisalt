@@ -280,6 +280,9 @@ struct Qwen4RealRuntime::Impl {
     uint8_t *lm;
     uint32_t *sign = nullptr, *candidates = nullptr;
     int32_t *ids;
+    int32_t *topk_ids = nullptr;
+    float *topk_vals = nullptr;
+    int32_t *penalty_ids = nullptr;
     static constexpr int B = NAVISALT_A2_BATCH;
     float *residual, *inj, *projections, *context, *emb;
     std::unique_ptr<Mtp> mtp;
@@ -323,6 +326,9 @@ struct Qwen4RealRuntime::Impl {
         context = gpu.alloc<float>(B * 4096);
         emb = gpu.alloc<float>(B * D);
         ids = gpu.alloc<int32_t>(B);
+        topk_ids = gpu.alloc<int32_t>(B * 64);
+        topk_vals = gpu.alloc<float>(B * 64);
+        penalty_ids = gpu.alloc<int32_t>(256);
         lm = gpu.q8(m.output, V, D);
         head = {gpu.upload(m.output_hc_norm, H), gpu.q8(m.output_hc_down, 256, H),
                 gpu.q8(m.output_hc_up, H, 256)};
@@ -675,6 +681,46 @@ struct Qwen4RealRuntime::Impl {
                                                                   int history_len = 0) {
         std::vector<spec::SamplingDistribution> result;
         result.reserve(static_cast<std::size_t>(n));
+        const bool fast_topk = !sign && temp > 0 && cfg.top_k > 0 && cfg.top_k <= 64 && n <= B;
+        std::array<int32_t, 256> penalty_host{};
+        auto upload_penalty_ids = [&](const int32_t *hist, int hist_len) {
+            if (!hist || hist_len <= 0 || !(cfg.presence_penalty > 0.0f))
+                return 0;
+            const int start = hist_len > 256 ? hist_len - 256 : 0;
+            int count = 0;
+            for (int i = start; i < hist_len; ++i) {
+                const int32_t token = hist[i];
+                if (token < 0 || token >= V)
+                    continue;
+                bool duplicate = false;
+                for (int j = 0; j < count; ++j)
+                    if (penalty_host[static_cast<std::size_t>(j)] == token) {
+                        duplicate = true;
+                        break;
+                    }
+                if (!duplicate)
+                    penalty_host[static_cast<std::size_t>(count++)] = token;
+            }
+            if (count > 0)
+                check(navisalt_hip_a2_h2d(gpu.ctx, penalty_ids, penalty_host.data(),
+                                          static_cast<std::size_t>(count) * sizeof(int32_t)));
+            return count;
+        };
+        auto topk_distribution = [&](float *d_logits, std::size_t slot, const int32_t *hist,
+                                     int hist_len) {
+            const int n_penalty = upload_penalty_ids(hist, hist_len);
+            check(navisalt_a2_penalty_topk_async(gpu.ctx, d_logits, V, penalty_ids, n_penalty,
+                                                 cfg.presence_penalty, cfg.top_k,
+                                                 topk_ids + slot * 64, topk_vals + slot * 64));
+            std::array<int32_t, 64> host_ids{};
+            std::array<float, 64> host_vals{};
+            check(navisalt_hip_a2_d2h(gpu.ctx, host_ids.data(), topk_ids + slot * 64,
+                                      static_cast<std::size_t>(cfg.top_k) * sizeof(int32_t)));
+            check(navisalt_hip_a2_d2h(gpu.ctx, host_vals.data(), topk_vals + slot * 64,
+                                      static_cast<std::size_t>(cfg.top_k) * sizeof(float)));
+            return spec::build_sampling_distribution(host_vals.data(), cfg.top_k, host_ids.data(),
+                                                     temp, cfg.top_k, cfg.top_p);
+        };
         if (sign) {
             std::array<int32_t, 1024> token_ids{};
             for (int i = 0; i < n; i++) {
@@ -704,16 +750,25 @@ struct Qwen4RealRuntime::Impl {
             check(navisalt_hip_a2_q8_0_gemv_batch_async(gpu.ctx, lm, gpu.x, batch_logits, V, D, n));
             if (profile)
                 check(hipEventRecord(gpu.events.back(), gpu.stream));
-            for (int i = 0; i < n; i++) {
-                check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), batch_logits + size_t(i) * V,
-                                          V * sizeof(float)));
-                if (history)
-                    spec::apply_presence_penalty(scores.data(), V, nullptr, history,
-                                                 history_len + i, cfg.presence_penalty);
-                auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
-                                                              cfg.top_k, cfg.top_p);
-                require(!dist.empty(), "Empty sampling distribution");
-                result.push_back(std::move(dist));
+            if (fast_topk) {
+                for (int i = 0; i < n; i++) {
+                    auto dist = topk_distribution(batch_logits + size_t(i) * V, static_cast<std::size_t>(i),
+                                                  history, history ? history_len + i : 0);
+                    require(!dist.empty(), "Empty sampling distribution");
+                    result.push_back(std::move(dist));
+                }
+            } else {
+                for (int i = 0; i < n; i++) {
+                    check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), batch_logits + size_t(i) * V,
+                                              V * sizeof(float)));
+                    if (history)
+                        spec::apply_presence_penalty(scores.data(), V, nullptr, history,
+                                                     history_len + i, cfg.presence_penalty);
+                    auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
+                                                                  cfg.top_k, cfg.top_p);
+                    require(!dist.empty(), "Empty sampling distribution");
+                    result.push_back(std::move(dist));
+                }
             }
         } else {
             check(navisalt_a2_mix(gpu.ctx, head, residual, gpu.x, nullptr, m.rms_eps, n));
@@ -721,14 +776,21 @@ struct Qwen4RealRuntime::Impl {
                 check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, gpu.x + i * D, gpu.y, V, D));
                 if (profile && i + 1 == n)
                     check(hipEventRecord(gpu.events.back(), gpu.stream));
-                check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), gpu.y, V * sizeof(float)));
-                if (history)
-                    spec::apply_presence_penalty(scores.data(), V, nullptr, history,
-                                                 history_len + i, cfg.presence_penalty);
-                auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
-                                                              cfg.top_k, cfg.top_p);
-                require(!dist.empty(), "Empty sampling distribution");
-                result.push_back(std::move(dist));
+                if (fast_topk) {
+                    auto dist = topk_distribution(gpu.y, 0, history,
+                                                  history ? history_len + i : 0);
+                    require(!dist.empty(), "Empty sampling distribution");
+                    result.push_back(std::move(dist));
+                } else {
+                    check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), gpu.y, V * sizeof(float)));
+                    if (history)
+                        spec::apply_presence_penalty(scores.data(), V, nullptr, history,
+                                                     history_len + i, cfg.presence_penalty);
+                    auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
+                                                                  cfg.top_k, cfg.top_p);
+                    require(!dist.empty(), "Empty sampling distribution");
+                    result.push_back(std::move(dist));
+                }
             }
         }
         return result;
@@ -740,6 +802,44 @@ struct Qwen4RealRuntime::Impl {
         // output_hc_norm is part of the final mixer, not a second output RMSNorm.
         check(navisalt_a2_mix(gpu.ctx, head, residual + last * H, gpu.x, nullptr, m.rms_eps, 1));
         uint32_t selected[1024];
+        const bool fast_topk = !sign && temp > 0 && cfg.top_k > 0 && cfg.top_k <= 64;
+        std::array<int32_t, 256> penalty_host{};
+        auto upload_penalty_ids = [&](const int32_t *hist, int hist_len) {
+            if (!hist || hist_len <= 0 || !(cfg.presence_penalty > 0.0f))
+                return 0;
+            const int start = hist_len > 256 ? hist_len - 256 : 0;
+            int count = 0;
+            for (int i = start; i < hist_len; ++i) {
+                const int32_t token = hist[i];
+                if (token < 0 || token >= V)
+                    continue;
+                bool duplicate = false;
+                for (int j = 0; j < count; ++j)
+                    if (penalty_host[static_cast<std::size_t>(j)] == token) {
+                        duplicate = true;
+                        break;
+                    }
+                if (!duplicate)
+                    penalty_host[static_cast<std::size_t>(count++)] = token;
+            }
+            if (count > 0)
+                check(navisalt_hip_a2_h2d(gpu.ctx, penalty_ids, penalty_host.data(),
+                                          static_cast<std::size_t>(count) * sizeof(int32_t)));
+            return count;
+        };
+        auto topk_distribution = [&](float *d_logits) {
+            const int n_penalty = upload_penalty_ids(history, history_len);
+            check(navisalt_a2_penalty_topk_async(gpu.ctx, d_logits, V, penalty_ids, n_penalty,
+                                                 cfg.presence_penalty, cfg.top_k, topk_ids, topk_vals));
+            std::array<int32_t, 64> host_ids{};
+            std::array<float, 64> host_vals{};
+            check(navisalt_hip_a2_d2h(gpu.ctx, host_ids.data(), topk_ids,
+                                      static_cast<std::size_t>(cfg.top_k) * sizeof(int32_t)));
+            check(navisalt_hip_a2_d2h(gpu.ctx, host_vals.data(), topk_vals,
+                                      static_cast<std::size_t>(cfg.top_k) * sizeof(float)));
+            return spec::build_sampling_distribution(host_vals.data(), cfg.top_k, host_ids.data(),
+                                                     temp, cfg.top_k, cfg.top_p);
+        };
         if (sign) {
             check(navisalt_hip_a2_sync(gpu.ctx));
             check(navisalt_lm_head_sieve_q8_0_async(gpu.fused, gpu.x, sign, lm, candidates, gpu.y, ids,
@@ -761,7 +861,8 @@ struct Qwen4RealRuntime::Impl {
                 require(id >= 0 && id < V, "Invalid best token");
                 return id;
             }
-            check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), gpu.y, V * sizeof(float)));
+            if (!fast_topk)
+                check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), gpu.y, V * sizeof(float)));
         }
         if (temp > 0) {
             if (sign) {
@@ -773,6 +874,11 @@ struct Qwen4RealRuntime::Impl {
                                                  history_len, cfg.presence_penalty);
                 auto dist = spec::build_sampling_distribution(scores.data(), 1024, token_ids.data(),
                                                               temp, cfg.top_k, cfg.top_p);
+                require(!dist.empty(), "Empty sampling distribution");
+                return spec::sample_distribution(dist, rng);
+            }
+            if (fast_topk) {
+                auto dist = topk_distribution(gpu.y);
                 require(!dist.empty(), "Empty sampling distribution");
                 return spec::sample_distribution(dist, rng);
             }
