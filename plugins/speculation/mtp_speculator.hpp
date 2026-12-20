@@ -179,7 +179,7 @@ inline double uniform01(std::mt19937_64& rng) noexcept {
 // index == token id. Applied before top-k/top-p truncation and temperature.
 inline void apply_presence_penalty(float* logits, int logits_count,
                                    const int32_t* token_ids, const int32_t* history,
-                                   int history_len, float penalty, int window = 256) {
+                                   int history_len, float penalty, int window = 2048) {
     if (!logits || logits_count <= 0 || !history || history_len <= 0 ||
         !(penalty > 0.0f) || !std::isfinite(penalty))
         return;
@@ -198,21 +198,20 @@ inline void apply_presence_penalty(float* logits, int logits_count,
             }
         }
     };
-    if (span <= 256) {
-        int32_t seen[256];
-        int seen_count = 0;
+    if (span <= 2048) {
+        constexpr int kTableSize = 4096;
+        constexpr uint32_t kTableMask = kTableSize - 1;
+        int32_t seen_tab[kTableSize];
+        std::fill_n(seen_tab, kTableSize, -1);
         for (int i = history_len - 1; i >= start; --i) {
             const int32_t token = history[i];
             if (token < 0) continue;
-            bool duplicate = false;
-            for (int j = 0; j < seen_count; ++j) {
-                if (seen[j] == token) {
-                    duplicate = true;
-                    break;
-                }
+            uint32_t slot = (static_cast<uint32_t>(token) * 2654435761u) & kTableMask;
+            while (seen_tab[slot] != -1 && seen_tab[slot] != token) {
+                slot = (slot + 1u) & kTableMask;
             }
-            if (duplicate) continue;
-            seen[seen_count++] = token;
+            if (seen_tab[slot] == token) continue;
+            seen_tab[slot] = token;
             apply(token);
         }
         return;

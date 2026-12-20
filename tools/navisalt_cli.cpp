@@ -450,25 +450,36 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             int produced = 0;
             bool aborted = false;
             std::string eff_prompt = req.prompt;
+            std::string effort_hint;
             int no_think_override = -1;
             if (req.reasoning_effort == "off" || req.reasoning_effort == "none") {
                 no_think_override = 1;
             } else if (req.reasoning_effort == "low") {
                 no_think_override = 0;
-                eff_prompt = "Think briefly (1-2 short sentences) before answering.\n\n" + req.prompt;
+                effort_hint = "Think briefly (1-2 short sentences) before answering.\n\n";
             } else if (req.reasoning_effort == "medium") {
                 no_think_override = 0;
             } else if (req.reasoning_effort == "high") {
                 no_think_override = 0;
-                eff_prompt = "Think thoroughly step by step and verify your reasoning before answering.\n\n" +
-                             req.prompt;
+                effort_hint =
+                    "Think thoroughly step by step and verify your reasoning before answering.\n\n";
             }
             const bool eff_think =
                 (no_think_override < 0) ? !live_no_think.load(std::memory_order_relaxed)
                                         : (no_think_override == 0);
+            const bool use_chatml = !req.messages.empty();
+            if (use_chatml) {
+                eff_prompt = navisalt::format_qwen_chatml(req, eff_think, effort_hint);
+            } else if (!effort_hint.empty()) {
+                eff_prompt = effort_hint + req.prompt;
+            }
             bool in_think = eff_think;
             bool trim_post_think = false;
+            bool in_tool_call = false;
+            bool tool_stop = false;
+            int tool_call_seq = 0;
             std::string think_buf;
+            std::string tool_buf;
             auto emit_split = [&](const std::string& reasoning, const std::string& text) -> bool {
                 if (reasoning.empty() && text.empty()) return true;
                 navisalt::GenerationChunk chunk;
@@ -484,11 +495,79 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                 }
                 return true;
             };
+            auto emit_tool_call = [&](const navisalt::ToolCall& tc) -> bool {
+                navisalt::GenerationChunk chunk;
+                chunk.tool_calls.push_back(tc);
+                chunk.prompt_tokens =
+                    stats.prefill_tokens > 0 ? stats.prefill_tokens : prompt_tokens;
+                chunk.completion_tokens = produced;
+                chunk.stop_reason = "tool_calls";
+                if (emit && !emit(chunk)) {
+                    aborted = true;
+                    return false;
+                }
+                return true;
+            };
+            auto handle_content_piece = [&](const std::string& piece) -> bool {
+                if (!req.has_tools) {
+                    return emit_split("", piece);
+                }
+                static constexpr char kToolOpen[] = "<tool_call>";
+                static constexpr size_t kToolOpenLen = 11;
+                static constexpr char kToolClose[] = "</tool_call>";
+                static constexpr size_t kToolCloseLen = 12;
+                tool_buf += piece;
+                while (!tool_buf.empty()) {
+                    if (in_tool_call) {
+                        const size_t close_pos = tool_buf.find(kToolClose);
+                        if (close_pos == std::string::npos) return true;
+                        const std::string inner = tool_buf.substr(0, close_pos);
+                        tool_buf.erase(0, close_pos + kToolCloseLen);
+                        in_tool_call = false;
+                        navisalt::ToolCall tc;
+                        if (navisalt::parse_qwen_tool_call(inner, &tc)) {
+                            tc.id = "call_" + std::to_string(req_id) + "_" +
+                                    std::to_string(tool_call_seq++);
+                            if (!emit_tool_call(tc)) return false;
+                            tool_stop = true;
+                            return false;
+                        }
+                        if (!emit_split("", std::string(kToolOpen) + inner + kToolClose)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    const size_t open_pos = tool_buf.find(kToolOpen);
+                    if (open_pos != std::string::npos) {
+                        const std::string before = tool_buf.substr(0, open_pos);
+                        tool_buf.erase(0, open_pos + kToolOpenLen);
+                        in_tool_call = true;
+                        if (!before.empty() && !emit_split("", before)) return false;
+                        continue;
+                    }
+                    size_t hold = 0;
+                    const size_t max_hold = std::min(tool_buf.size(), kToolOpenLen - 1);
+                    for (size_t len = max_hold; len > 0; --len) {
+                        if (tool_buf.compare(tool_buf.size() - len, len, kToolOpen, len) == 0) {
+                            hold = len;
+                            break;
+                        }
+                    }
+                    if (tool_buf.size() > hold) {
+                        const std::string flush = tool_buf.substr(0, tool_buf.size() - hold);
+                        tool_buf.erase(0, tool_buf.size() - hold);
+                        if (!emit_split("", flush)) return false;
+                    }
+                    return true;
+                }
+                return true;
+            };
             {
                 std::lock_guard<std::mutex> runtime_lock(runtime_mu);
                 try {
                     real_runtime->generate(
-                        eff_prompt, n_predict, req.temperature, false, &generated, &stats, false,
+                        eff_prompt, n_predict, req.temperature, use_chatml, &generated, &stats,
+                        false,
                         [&](const std::string& piece) -> bool {
                             ++produced;
                             if (in_think) {
@@ -509,7 +588,9 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                                     }
                                     if (skip > 0) apart.erase(0, skip);
                                     if (!apart.empty()) trim_post_think = false;
-                                    return emit_split(rpart, apart);
+                                    if (!rpart.empty() && !emit_split(rpart, "")) return false;
+                                    if (!apart.empty()) return handle_content_piece(apart);
+                                    return true;
                                 }
                                 size_t hold = 0;
                                 const size_t max_hold =
@@ -537,9 +618,9 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                                 }
                                 if (skip == piece.size()) return true;
                                 trim_post_think = false;
-                                return emit_split("", piece.substr(skip));
+                                return handle_content_piece(piece.substr(skip));
                             }
-                            return emit_split("", piece);
+                            return handle_content_piece(piece);
                         },
                         no_think_override);
                 } catch (const std::exception& e) {
@@ -547,9 +628,14 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                     return false;
                 }
             }
-            if (!aborted && in_think && !think_buf.empty()) {
-                emit_split(think_buf, "");
-                think_buf.clear();
+            if (!aborted && !tool_stop) {
+                if (in_think && !think_buf.empty()) {
+                    emit_split(think_buf, "");
+                    think_buf.clear();
+                } else if (!tool_buf.empty()) {
+                    emit_split("", (in_tool_call ? "<tool_call>" : "") + tool_buf);
+                    tool_buf.clear();
+                }
             }
             const int prompt_tok = stats.prefill_tokens > 0 ? stats.prefill_tokens : prompt_tokens;
             const int completion_tok =
@@ -560,7 +646,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                 last.done = true;
                 last.prompt_tokens = prompt_tok;
                 last.completion_tokens = completion_tok;
-                last.stop_reason = "stop";
+                last.stop_reason = tool_stop ? "tool_calls" : "stop";
                 ok = !emit || emit(last);
             }
             const double req_ms =

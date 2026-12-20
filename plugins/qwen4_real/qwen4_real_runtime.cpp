@@ -598,7 +598,7 @@ struct Qwen4RealRuntime::Impl {
         ids = gpu.alloc<int32_t>(B);
         topk_ids = gpu.alloc<int32_t>(B * 64);
         topk_vals = gpu.alloc<float>(B * 64);
-        penalty_ids = gpu.alloc<int32_t>(256);
+        penalty_ids = gpu.alloc<int32_t>(2048);
         lm = gpu.q8(m.output, V, D);
         head = {gpu.upload(m.output_hc_norm, H), gpu.q8(m.output_hc_down, 256, H),
                 gpu.q8(m.output_hc_up, H, 256)};
@@ -962,24 +962,27 @@ struct Qwen4RealRuntime::Impl {
         std::vector<spec::SamplingDistribution> result;
         result.reserve(static_cast<std::size_t>(n));
         const bool fast_topk = !sign && temp > 0 && cfg.top_k > 0 && cfg.top_k <= 64 && n <= B;
-        std::array<int32_t, 256> penalty_host{};
+        std::array<int32_t, 2048> penalty_host{};
         auto upload_penalty_ids = [&](const int32_t *hist, int hist_len) {
             if (!hist || hist_len <= 0 || !(cfg.presence_penalty > 0.0f))
                 return 0;
-            const int start = hist_len > 256 ? hist_len - 256 : 0;
+            const int start = hist_len > 2048 ? hist_len - 2048 : 0;
+            constexpr int kTableSize = 4096;
+            constexpr uint32_t kTableMask = kTableSize - 1;
+            int32_t seen_tab[kTableSize];
+            std::fill_n(seen_tab, kTableSize, -1);
             int count = 0;
-            for (int i = start; i < hist_len; ++i) {
+            for (int i = hist_len - 1; i >= start; --i) {
                 const int32_t token = hist[i];
                 if (token < 0 || token >= V)
                     continue;
-                bool duplicate = false;
-                for (int j = 0; j < count; ++j)
-                    if (penalty_host[static_cast<std::size_t>(j)] == token) {
-                        duplicate = true;
-                        break;
-                    }
-                if (!duplicate)
-                    penalty_host[static_cast<std::size_t>(count++)] = token;
+                uint32_t slot = (static_cast<uint32_t>(token) * 2654435761u) & kTableMask;
+                while (seen_tab[slot] != -1 && seen_tab[slot] != token)
+                    slot = (slot + 1u) & kTableMask;
+                if (seen_tab[slot] == token)
+                    continue;
+                seen_tab[slot] = token;
+                penalty_host[static_cast<std::size_t>(count++)] = token;
             }
             if (count > 0)
                 check(navisalt_hip_a2_h2d(gpu.ctx, penalty_ids, penalty_host.data(),
@@ -1083,24 +1086,27 @@ struct Qwen4RealRuntime::Impl {
         check(navisalt_a2_mix(gpu.ctx, head, residual + last * H, gpu.x, nullptr, m.rms_eps, 1));
         uint32_t selected[1024];
         const bool fast_topk = !sign && temp > 0 && cfg.top_k > 0 && cfg.top_k <= 64;
-        std::array<int32_t, 256> penalty_host{};
+        std::array<int32_t, 2048> penalty_host{};
         auto upload_penalty_ids = [&](const int32_t *hist, int hist_len) {
             if (!hist || hist_len <= 0 || !(cfg.presence_penalty > 0.0f))
                 return 0;
-            const int start = hist_len > 256 ? hist_len - 256 : 0;
+            const int start = hist_len > 2048 ? hist_len - 2048 : 0;
+            constexpr int kTableSize = 4096;
+            constexpr uint32_t kTableMask = kTableSize - 1;
+            int32_t seen_tab[kTableSize];
+            std::fill_n(seen_tab, kTableSize, -1);
             int count = 0;
-            for (int i = start; i < hist_len; ++i) {
+            for (int i = hist_len - 1; i >= start; --i) {
                 const int32_t token = hist[i];
                 if (token < 0 || token >= V)
                     continue;
-                bool duplicate = false;
-                for (int j = 0; j < count; ++j)
-                    if (penalty_host[static_cast<std::size_t>(j)] == token) {
-                        duplicate = true;
-                        break;
-                    }
-                if (!duplicate)
-                    penalty_host[static_cast<std::size_t>(count++)] = token;
+                uint32_t slot = (static_cast<uint32_t>(token) * 2654435761u) & kTableMask;
+                while (seen_tab[slot] != -1 && seen_tab[slot] != token)
+                    slot = (slot + 1u) & kTableMask;
+                if (seen_tab[slot] == token)
+                    continue;
+                seen_tab[slot] = token;
+                penalty_host[static_cast<std::size_t>(count++)] = token;
             }
             if (count > 0)
                 check(navisalt_hip_a2_h2d(gpu.ctx, penalty_ids, penalty_host.data(),

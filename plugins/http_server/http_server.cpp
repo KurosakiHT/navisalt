@@ -4,8 +4,10 @@
 #include "navisalt/hardware_probe.hpp"
 
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
 #include <cfloat>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -299,6 +301,54 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+std::string json_stringify(const JsonValue& v) {
+    switch (v.type) {
+        case JsonValue::NUL:
+            return "null";
+        case JsonValue::BOOL:
+            return v.boolean ? "true" : "false";
+        case JsonValue::NUMBER: {
+            if (!std::isfinite(v.number)) return "null";
+            char buf[64];
+            auto res = std::to_chars(buf, buf + sizeof(buf), v.number);
+            if (res.ec == std::errc()) return std::string(buf, res.ptr);
+            std::snprintf(buf, sizeof(buf), "%.17g", v.number);
+            return std::string(buf);
+        }
+        case JsonValue::STRING:
+            return "\"" + json_escape(v.str) + "\"";
+        case JsonValue::ARRAY: {
+            std::string out = "[";
+            for (size_t i = 0; i < v.array.size(); ++i) {
+                if (i > 0) out += ',';
+                out += json_stringify(v.array[i]);
+            }
+            out += ']';
+            return out;
+        }
+        case JsonValue::OBJECT: {
+            std::string out = "{";
+            bool first = true;
+            for (const auto& kv : v.object) {
+                if (!first) out += ',';
+                first = false;
+                out += "\"" + json_escape(kv.first) + "\":" + json_stringify(kv.second);
+            }
+            out += '}';
+            return out;
+        }
+    }
+    return "null";
+}
+
+std::string trim_ws(const std::string& s) {
+    size_t b = 0;
+    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    size_t e = s.size();
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
 std::string string_field(const JsonValue& obj, const char* key, const std::string& def = "") {
     const JsonValue* v = obj.find(key);
     if (!v || v->type != JsonValue::STRING) return def;
@@ -435,6 +485,48 @@ bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style,
     }
     req.stream = bool_field(root, "stream", false);
     req.prompt = flatten_prompt(root, {});
+
+    if (const JsonValue* system = root.find("system")) {
+        const std::string sys_text = content_to_text(system);
+        if (!sys_text.empty()) {
+            ChatMessage sm;
+            sm.role = "system";
+            sm.content = sys_text;
+            req.messages.push_back(std::move(sm));
+        }
+    }
+    for (const JsonValue& msg : messages->array) {
+        if (msg.type != JsonValue::OBJECT) continue;
+        ChatMessage cm;
+        cm.role = string_field(msg, "role", "user");
+        cm.content = content_to_text(msg.find("content"));
+        cm.tool_call_id = string_field(msg, "tool_call_id");
+        cm.name = string_field(msg, "name");
+        if (const JsonValue* tcs = msg.find("tool_calls"); tcs && tcs->type == JsonValue::ARRAY) {
+            for (const JsonValue& tc_val : tcs->array) {
+                if (tc_val.type != JsonValue::OBJECT) continue;
+                ToolCall tc;
+                tc.id = string_field(tc_val, "id");
+                if (const JsonValue* fn = tc_val.find("function"); fn && fn->type == JsonValue::OBJECT) {
+                    tc.name = string_field(*fn, "name");
+                    if (const JsonValue* args = fn->find("arguments")) {
+                        if (args->type == JsonValue::STRING) tc.arguments = args->str;
+                        else if (args->type != JsonValue::NUL) tc.arguments = json_stringify(*args);
+                    }
+                }
+                if (tc.arguments.empty()) tc.arguments = "{}";
+                if (!tc.name.empty()) cm.tool_calls.push_back(std::move(tc));
+            }
+        }
+        req.messages.push_back(std::move(cm));
+    }
+    if (const JsonValue* tools = root.find("tools"); tools && tools->type == JsonValue::ARRAY && !tools->array.empty()) {
+        req.has_tools = true;
+        for (const JsonValue& tool : tools->array) {
+            if (!req.tools_json.empty()) req.tools_json += '\n';
+            req.tools_json += json_stringify(tool);
+        }
+    }
     return true;
 }
 
@@ -486,6 +578,198 @@ bool constant_time_equal(const std::string& a, const std::string& b) {
 }
 
 } // namespace
+
+std::string format_qwen_chatml(const ChatRequest& req, bool enable_think,
+                               const std::string& effort_hint) {
+    std::string sys_combined;
+    for (const ChatMessage& m : req.messages) {
+        if (m.role != "system" || m.content.empty()) continue;
+        if (!sys_combined.empty()) sys_combined += "\n\n";
+        sys_combined += m.content;
+    }
+    if (req.has_tools && !req.tools_json.empty()) {
+        if (!sys_combined.empty()) sys_combined += "\n\n";
+        sys_combined +=
+            "# Tools\n\n"
+            "You have access to the following functions:\n\n"
+            "<tools>\n" + req.tools_json + "\n</tools>\n\n"
+            "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+            "<tool_call>\n"
+            "<function=example_function_name>\n"
+            "<parameter=example_parameter_1>\n"
+            "value_1\n"
+            "</parameter>\n"
+            "<parameter=example_parameter_2>\n"
+            "value_2\n"
+            "</parameter>\n"
+            "</function>\n"
+            "</tool_call>\n\n"
+            "<IMPORTANT>\n"
+            "Reminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- STOP immediately after </tool_call> and wait for <tool_response>. NEVER invent or write <tool_response> or <tool_results> yourself.\n"
+            "</IMPORTANT>";
+    }
+
+    std::string out;
+    out.reserve(req.prompt.size() + sys_combined.size() + 256);
+    if (!sys_combined.empty()) {
+        out += "<|im_start|>system\n";
+        out += sys_combined;
+        out += "<|im_end|>\n";
+    }
+
+    int last_user_idx = -1;
+    for (size_t i = 0; i < req.messages.size(); ++i) {
+        if (req.messages[i].role == "user") last_user_idx = static_cast<int>(i);
+    }
+
+    for (size_t i = 0; i < req.messages.size(); ++i) {
+        const ChatMessage& m = req.messages[i];
+        if (m.role == "system") continue;
+
+        if (m.role == "tool") {
+            out += "<|im_start|>user\n";
+            bool first_tool = true;
+            while (i < req.messages.size() && req.messages[i].role == "tool") {
+                if (!first_tool) out += '\n';
+                first_tool = false;
+                out += "<tool_response>\n";
+                out += req.messages[i].content;
+                out += "\n</tool_response>";
+                ++i;
+            }
+            out += "<|im_end|>\n";
+            --i;
+            continue;
+        }
+
+        if (m.role == "assistant") {
+            out += "<|im_start|>assistant\n";
+            out += m.content;
+            for (const ToolCall& tc : m.tool_calls) {
+                if (!m.content.empty() || out.back() != '\n') out += '\n';
+                out += "<tool_call>\n<function=";
+                out += tc.name;
+                out += ">\n";
+                JsonValue parsed_args;
+                JsonParser parser(tc.arguments);
+                if (parser.parse(parsed_args) && parsed_args.type == JsonValue::OBJECT) {
+                    for (const auto& kv : parsed_args.object) {
+                        out += "<parameter=";
+                        out += kv.first;
+                        out += ">\n";
+                        if (kv.second.type == JsonValue::STRING) out += kv.second.str;
+                        else out += json_stringify(kv.second);
+                        out += "\n</parameter>\n";
+                    }
+                } else if (!tc.arguments.empty()) {
+                    out += tc.arguments;
+                    out += '\n';
+                }
+                out += "</function>\n</tool_call>";
+            }
+            out += "<|im_end|>\n";
+            continue;
+        }
+
+        out += "<|im_start|>user\n";
+        if (static_cast<int>(i) == last_user_idx && !effort_hint.empty()) {
+            out += effort_hint;
+        }
+        out += m.content;
+        out += "<|im_end|>\n";
+    }
+
+    out += "<|im_start|>assistant\n";
+    out += enable_think ? "<think>" : "<think>\n\n</think>\n\n";
+    return out;
+}
+
+bool parse_qwen_tool_call(const std::string& inner, ToolCall* out) {
+    if (!out) return false;
+    *out = ToolCall{};
+    const std::string s = trim_ws(inner);
+    if (s.empty()) return false;
+
+    const std::string fn_open = "<function=";
+    const size_t fn_pos = s.find(fn_open);
+    if (fn_pos != std::string::npos) {
+        const size_t name_start = fn_pos + fn_open.size();
+        const size_t name_end = s.find('>', name_start);
+        if (name_end == std::string::npos) return false;
+        out->name = trim_ws(s.substr(name_start, name_end - name_start));
+        if (out->name.empty()) return false;
+
+        const size_t fn_close = s.find("</function>", name_end + 1);
+        const std::string body =
+            s.substr(name_end + 1,
+                     fn_close == std::string::npos ? std::string::npos : (fn_close - name_end - 1));
+
+        std::string args_json = "{";
+        bool first_param = true;
+        size_t pos = 0;
+        const std::string param_open = "<parameter=";
+        const std::string param_close = "</parameter>";
+        while (true) {
+            const size_t p_pos = body.find(param_open, pos);
+            if (p_pos == std::string::npos) break;
+            const size_t key_start = p_pos + param_open.size();
+            const size_t key_end = body.find('>', key_start);
+            if (key_end == std::string::npos) break;
+            const std::string key = trim_ws(body.substr(key_start, key_end - key_start));
+            const size_t val_start = key_end + 1;
+            const size_t val_end = body.find(param_close, val_start);
+            if (val_end == std::string::npos) break;
+            std::string val = body.substr(val_start, val_end - val_start);
+            if (!val.empty() && val.front() == '\r') val.erase(0, 1);
+            if (!val.empty() && val.front() == '\n') val.erase(0, 1);
+            if (!val.empty() && val.back() == '\n') val.pop_back();
+            if (!val.empty() && val.back() == '\r') val.pop_back();
+            if (!key.empty()) {
+                if (!first_param) args_json += ',';
+                first_param = false;
+                args_json += "\"" + json_escape(key) + "\":";
+                const std::string vt = trim_ws(val);
+                bool emit_raw = false;
+                if (!vt.empty() &&
+                    (vt.front() == '{' || vt.front() == '[' || vt == "true" || vt == "false" ||
+                     vt == "null")) {
+                    JsonValue jv;
+                    JsonParser jp(vt);
+                    if (jp.parse(jv)) {
+                        args_json += json_stringify(jv);
+                        emit_raw = true;
+                    }
+                }
+                if (!emit_raw) {
+                    args_json += "\"" + json_escape(val) + "\"";
+                }
+            }
+            pos = val_end + param_close.size();
+        }
+        args_json += '}';
+        out->arguments = std::move(args_json);
+        return true;
+    }
+
+    if (s.front() == '{') {
+        JsonValue root;
+        JsonParser parser(s);
+        if (!parser.parse(root) || root.type != JsonValue::OBJECT) return false;
+        out->name = string_field(root, "name");
+        if (out->name.empty()) return false;
+        if (const JsonValue* args = root.find("arguments")) {
+            if (args->type == JsonValue::STRING) out->arguments = args->str;
+            else if (args->type != JsonValue::NUL) out->arguments = json_stringify(*args);
+        }
+        if (out->arguments.empty()) out->arguments = "{}";
+        return true;
+    }
+    return false;
+}
 
 HttpServer::HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
                        std::string api_key, int max_tokens_limit,
@@ -876,9 +1160,11 @@ void HttpServer::send_error(int fd, int status, const char* reason, const std::s
 bool HttpServer::generate(const ChatRequest& req,
                           const std::function<bool(const GenerationChunk&)>& on_chunk,
                           std::string& out_text, int& prompt_tokens, int& completion_tokens,
-                          std::string& stop_reason, std::string* out_reasoning) {
+                          std::string& stop_reason, std::string* out_reasoning,
+                          std::vector<ToolCall>* out_tool_calls) {
     out_text.clear();
     if (out_reasoning) out_reasoning->clear();
+    if (out_tool_calls) out_tool_calls->clear();
     prompt_tokens = 0;
     completion_tokens = 0;
     stop_reason.clear();
@@ -888,6 +1174,10 @@ bool HttpServer::generate(const ChatRequest& req,
     auto emit = [&](const GenerationChunk& chunk) -> bool {
         if (!chunk.text.empty()) out_text += chunk.text;
         if (out_reasoning && !chunk.reasoning.empty()) *out_reasoning += chunk.reasoning;
+        if (out_tool_calls && !chunk.tool_calls.empty()) {
+            out_tool_calls->insert(out_tool_calls->end(), chunk.tool_calls.begin(),
+                                   chunk.tool_calls.end());
+        }
         if (chunk.prompt_tokens > 0) prompt_tokens = chunk.prompt_tokens;
         if (chunk.completion_tokens > 0) completion_tokens = chunk.completion_tokens;
         if (!chunk.stop_reason.empty()) stop_reason = chunk.stop_reason;
@@ -1153,31 +1443,58 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             finish_status(200);
             return;
         }
+        int tool_idx = 0;
+        bool emitted_tools = false;
         auto on_chunk = [&](const GenerationChunk& chunk) -> bool {
-            if (chunk.text.empty() && chunk.reasoning.empty()) return true;
-            std::string delta = "{";
-            if (!chunk.reasoning.empty()) {
-                delta += "\"reasoning_content\":\"" + json_escape(chunk.reasoning) + "\"";
+            if (chunk.text.empty() && chunk.reasoning.empty() && chunk.tool_calls.empty()) {
+                return true;
             }
-            if (!chunk.text.empty()) {
-                if (!chunk.reasoning.empty()) delta += ",";
-                delta += "\"content\":\"" + json_escape(chunk.text) + "\"";
+            if (!chunk.text.empty() || !chunk.reasoning.empty()) {
+                std::string delta = "{";
+                if (!chunk.reasoning.empty()) {
+                    delta += "\"reasoning_content\":\"" + json_escape(chunk.reasoning) + "\"";
+                }
+                if (!chunk.text.empty()) {
+                    if (!chunk.reasoning.empty()) delta += ",";
+                    delta += "\"content\":\"" + json_escape(chunk.text) + "\"";
+                }
+                delta += "}";
+                std::string event = "data: {\"id\":\"" + id +
+                                    "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                                    std::to_string(created) + ",\"model\":\"" +
+                                    json_escape(model) +
+                                    "\",\"choices\":[{\"index\":0,\"delta\":" + delta +
+                                    ",\"finish_reason\":null}]}\n\n";
+                if (!send_all(fd, event)) return false;
             }
-            delta += "}";
-            std::string event = "data: {\"id\":\"" + id +
-                                "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-                                std::to_string(created) + ",\"model\":\"" + json_escape(model) +
-                                "\",\"choices\":[{\"index\":0,\"delta\":" + delta +
-                                ",\"finish_reason\":null}]}\n\n";
-            return send_all(fd, event);
+            for (const ToolCall& tc : chunk.tool_calls) {
+                emitted_tools = true;
+                const std::string tc_id =
+                    tc.id.empty() ? ("call_" + std::to_string(id_num) + "_" +
+                                     std::to_string(tool_idx))
+                                  : tc.id;
+                const std::string tc_args = tc.arguments.empty() ? "{}" : tc.arguments;
+                std::string event =
+                    "data: {\"id\":\"" + id +
+                    "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                    std::to_string(created) + ",\"model\":\"" + json_escape(model) +
+                    "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":" +
+                    std::to_string(tool_idx++) + ",\"id\":\"" + json_escape(tc_id) +
+                    "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name) +
+                    "\",\"arguments\":\"" + json_escape(tc_args) +
+                    "\"}}]},\"finish_reason\":null}]}\n\n";
+                if (!send_all(fd, event)) return false;
+            }
+            return true;
         };
         std::string out_text;
         std::string out_reasoning;
+        std::vector<ToolCall> out_tool_calls;
         int prompt_tokens = 0;
         int completion_tokens = 0;
         std::string stop_reason;
         const bool ok = generate(req, on_chunk, out_text, prompt_tokens, completion_tokens,
-                                 stop_reason, &out_reasoning);
+                                 stop_reason, &out_reasoning, &out_tool_calls);
         metrics_.prompt_tokens_total.fetch_add(static_cast<uint64_t>(prompt_tokens));
         metrics_.completion_tokens_total.fetch_add(static_cast<uint64_t>(completion_tokens));
         if (!ok) {
@@ -1186,11 +1503,13 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             finish_status(500);
             return;
         }
+        const std::string final_reason =
+            (emitted_tools || stop_reason == "tool_calls") ? "tool_calls" : stop_reason;
         const std::string final_event =
             "data: {\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
             std::to_string(created) + ",\"model\":\"" + json_escape(model) +
             "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" +
-            json_escape(stop_reason) + "\"}]}\n\n";
+            json_escape(final_reason) + "\"}]}\n\n";
         send_all(fd, final_event);
         send_all(fd, "data: [DONE]\n\n");
         finish_status(200);
@@ -1199,11 +1518,12 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
     std::string out_text;
     std::string out_reasoning;
+    std::vector<ToolCall> out_tool_calls;
     int prompt_tokens = 0;
     int completion_tokens = 0;
     std::string stop_reason;
     const bool ok = generate(req, nullptr, out_text, prompt_tokens, completion_tokens,
-                             stop_reason, &out_reasoning);
+                             stop_reason, &out_reasoning, &out_tool_calls);
     metrics_.prompt_tokens_total.fetch_add(static_cast<uint64_t>(prompt_tokens));
     metrics_.completion_tokens_total.fetch_add(static_cast<uint64_t>(completion_tokens));
     if (!ok) {
@@ -1215,12 +1535,37 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     if (!out_reasoning.empty()) {
         message += ",\"reasoning_content\":\"" + json_escape(out_reasoning) + "\"";
     }
-    message += ",\"content\":\"" + json_escape(out_text) + "\"}";
+    if (!out_tool_calls.empty()) {
+        if (out_text.empty()) {
+            message += ",\"content\":null";
+        } else {
+            message += ",\"content\":\"" + json_escape(out_text) + "\"";
+        }
+        message += ",\"tool_calls\":[";
+        for (size_t i = 0; i < out_tool_calls.size(); ++i) {
+            if (i > 0) message += ',';
+            const ToolCall& tc = out_tool_calls[i];
+            const std::string tc_id =
+                tc.id.empty() ? ("call_" + std::to_string(id_num) + "_" + std::to_string(i))
+                              : tc.id;
+            const std::string tc_args = tc.arguments.empty() ? "{}" : tc.arguments;
+            message += "{\"id\":\"" + json_escape(tc_id) +
+                       "\",\"type\":\"function\",\"function\":{\"name\":\"" +
+                       json_escape(tc.name) + "\",\"arguments\":\"" + json_escape(tc_args) +
+                       "\"}}";
+        }
+        message += "]";
+    } else {
+        message += ",\"content\":\"" + json_escape(out_text) + "\"";
+    }
+    message += "}";
+    const std::string final_reason =
+        (!out_tool_calls.empty() || stop_reason == "tool_calls") ? "tool_calls" : stop_reason;
     const std::string response =
         "{\"id\":\"" + id + "\",\"object\":\"chat.completion\",\"created\":" +
         std::to_string(created) + ",\"model\":\"" + json_escape(model) +
         "\",\"choices\":[{\"index\":0,\"message\":" + message +
-        ",\"finish_reason\":\"" + json_escape(stop_reason) +
+        ",\"finish_reason\":\"" + json_escape(final_reason) +
         "\"}],\"usage\":{\"prompt_tokens\":" + std::to_string(prompt_tokens) +
         ",\"completion_tokens\":" + std::to_string(completion_tokens) +
         ",\"total_tokens\":" + std::to_string(total_tokens) + "}}";

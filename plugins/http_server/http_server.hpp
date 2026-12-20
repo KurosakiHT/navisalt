@@ -15,10 +15,27 @@
 
 namespace navisalt {
 
+struct ToolCall {
+    std::string id;
+    std::string name;
+    std::string arguments;
+};
+
+struct ChatMessage {
+    std::string role;
+    std::string content;
+    std::string tool_call_id;
+    std::string name;
+    std::vector<ToolCall> tool_calls;
+};
+
 struct ChatRequest {
     enum ApiStyle { OPENAI, ANTHROPIC };
     std::string model;
     std::string prompt;
+    std::vector<ChatMessage> messages;
+    std::string tools_json;
+    bool has_tools = false;
     int max_tokens = 256;
     float temperature = 0.0f;
     std::string reasoning_effort;
@@ -29,11 +46,16 @@ struct ChatRequest {
 struct GenerationChunk {
     std::string text;
     std::string reasoning;
+    std::vector<ToolCall> tool_calls;
     bool done = false;
     int prompt_tokens = 0;
     int completion_tokens = 0;
     std::string stop_reason = "stop";
 };
+
+std::string format_qwen_chatml(const ChatRequest& req, bool enable_think,
+                               const std::string& effort_hint = "");
+bool parse_qwen_tool_call(const std::string& inner, ToolCall* out);
 
 using GenerateFn =
     std::function<bool(const ChatRequest& req, const std::function<bool(const GenerationChunk&)>& emit)>;
@@ -94,7 +116,8 @@ private:
     bool generate(const ChatRequest& req,
                   const std::function<bool(const GenerationChunk&)>& on_chunk,
                   std::string& out_text, int& prompt_tokens, int& completion_tokens,
-                  std::string& stop_reason, std::string* out_reasoning = nullptr);
+                  std::string& stop_reason, std::string* out_reasoning = nullptr,
+                  std::vector<ToolCall>* out_tool_calls = nullptr);
 
     void handle_health(int fd);
     void handle_metrics(int fd);

@@ -637,6 +637,94 @@ int main() {
         std::printf("PASS: POST /v1/runtime/config auth, validation, callback, and /health sync\n");
     }
 
+    // 17. ChatML formatting, Qwen tool_call parsing, and OpenAI tool_calls SSE/JSON output.
+    {
+        navisalt::ChatRequest creq;
+        creq.has_tools = true;
+        creq.tools_json = R"({"type":"function","function":{"name":"read","parameters":{"type":"object"}}})";
+        creq.messages.push_back({"system", "Be concise.", "", "", {}});
+        creq.messages.push_back({"user", "Read specs.md", "", "", {}});
+        navisalt::ToolCall hist_tc{"call_1", "read", R"({"path":"specs.md"})"};
+        creq.messages.push_back({"assistant", "", "", "", {hist_tc}});
+        creq.messages.push_back({"tool", "file contents", "call_1", "read", {}});
+        creq.messages.push_back({"user", "Summarize it", "", "", {}});
+
+        const std::string chatml = navisalt::format_qwen_chatml(creq, true, "Brief.\n\n");
+        if (!contains(chatml, "<|im_start|>system\nBe concise.") ||
+            !contains(chatml, "<tools>\n") ||
+            !contains(chatml, "<|im_start|>user\nRead specs.md<|im_end|>\n") ||
+            !contains(chatml, "<|im_start|>assistant\n<tool_call>\n<function=read>\n<parameter=path>\nspecs.md\n</parameter>\n</function>\n</tool_call><|im_end|>\n") ||
+            !contains(chatml, "<|im_start|>user\n<tool_response>\nfile contents\n</tool_response><|im_end|>\n") ||
+            !contains(chatml, "<|im_start|>user\nBrief.\n\nSummarize it<|im_end|>\n<|im_start|>assistant\n<think>")) {
+            return fail(("format_qwen_chatml output mismatch: " + chatml).c_str());
+        }
+
+        navisalt::ToolCall xml_tc;
+        if (!navisalt::parse_qwen_tool_call(
+                "\n<function=skill>\n<parameter=id>\nlocalize-windows-vn-linux\n</parameter>\n</function>\n",
+                &xml_tc) ||
+            xml_tc.name != "skill" ||
+            xml_tc.arguments != R"({"id":"localize-windows-vn-linux"})") {
+            return fail("parse_qwen_tool_call XML failed");
+        }
+        navisalt::ToolCall num_str_tc;
+        if (!navisalt::parse_qwen_tool_call(
+                "<function=cfg>\n<parameter=code>\n00123\n</parameter>\n<parameter=flag>\ntrue\n</parameter>\n</function>",
+                &num_str_tc) ||
+            num_str_tc.name != "cfg" ||
+            num_str_tc.arguments != R"({"code":"00123","flag":true})") {
+            return fail(("parse_qwen_tool_call param typing failed: " + num_str_tc.arguments).c_str());
+        }
+        navisalt::ToolCall json_tc;
+        if (!navisalt::parse_qwen_tool_call(
+                R"({"name":"read","arguments":{"path":"specs.md"}})", &json_tc) ||
+            json_tc.name != "read" ||
+            json_tc.arguments != R"({"path":"specs.md"})") {
+            return fail("parse_qwen_tool_call JSON failed");
+        }
+
+        bool saw_tools = false;
+        auto tgen = [&](const navisalt::ChatRequest& r,
+                        const std::function<bool(const navisalt::GenerationChunk&)>& emit) {
+            saw_tools = r.has_tools && r.messages.size() == 1;
+            navisalt::GenerationChunk c1;
+            c1.tool_calls.push_back({"call_42", "skill", R"({"id":"localize-windows-vn-linux"})"});
+            c1.prompt_tokens = 10;
+            c1.completion_tokens = 12;
+            c1.stop_reason = "tool_calls";
+            if (!emit(c1)) return false;
+            navisalt::GenerationChunk c2;
+            c2.done = true;
+            c2.prompt_tokens = 10;
+            c2.completion_tokens = 12;
+            c2.stop_reason = "tool_calls";
+            return emit(c2);
+        };
+        navisalt::HttpServer tserver("127.0.0.1", 0, "tool-model", tgen);
+        if (!tserver.start()) return fail("tool server start failed");
+        const int tport = tserver.bound_port();
+        const std::string tstream =
+            R"({"model":"tool-model","messages":[{"role":"user","content":"use skill"}],"tools":[{"type":"function","function":{"name":"skill"}}],"stream":true})";
+        if (!raw_request(tport, post_request("/v1/chat/completions", tstream), resp) ||
+            status_of(resp) != 200 || !saw_tools ||
+            !contains(resp, R"("tool_calls":[{"index":0,"id":"call_42","type":"function","function":{"name":"skill","arguments":"{\"id\":\"localize-windows-vn-linux\"}"}}])") ||
+            !contains(resp, R"("finish_reason":"tool_calls")")) {
+            tserver.stop();
+            return fail(("streaming tool_calls failed: " + resp).c_str());
+        }
+        const std::string tjson =
+            R"({"model":"tool-model","messages":[{"role":"user","content":"use skill"}],"tools":[{"type":"function","function":{"name":"skill"}}],"stream":false})";
+        if (!raw_request(tport, post_request("/v1/chat/completions", tjson), resp) ||
+            status_of(resp) != 200 ||
+            !contains(resp, R"("content":null,"tool_calls":[{"id":"call_42","type":"function","function":{"name":"skill","arguments":"{\"id\":\"localize-windows-vn-linux\"}"}}])") ||
+            !contains(resp, R"("finish_reason":"tool_calls")")) {
+            tserver.stop();
+            return fail(("non-streaming tool_calls failed: " + resp).c_str());
+        }
+        tserver.stop();
+        std::printf("PASS: ChatML formatting, tool_call parsing, and OpenAI tool_calls SSE/JSON\n");
+    }
+
     server.stop();
     std::printf("PASS: server stopped cleanly\n");
 

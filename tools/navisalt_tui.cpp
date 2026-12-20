@@ -1476,40 +1476,98 @@ pid_t spawn_serve_detached(const std::string& self_exe, const ServePreset& prese
 
 void view_logs_modal(const std::string& log_path, bool use_color) {
     bool follow = true;
+    bool wrap = true;
     int scroll = 0;
+    int h_scroll = 0;
     ::timeout(500);
     for (;;) {
         int rows = 0;
         int cols = 0;
         getmaxyx(stdscr, rows, cols);
-        const std::vector<std::string> lines = read_log_lines(log_path);
+        const std::vector<std::string> raw_lines = read_log_lines(log_path);
         const int body_h = std::max(1, rows - 4);
-        const int max_scroll = std::max(0, static_cast<int>(lines.size()) - body_h);
+        const int max_w = std::max(1, cols - 2);
+
+        std::vector<std::string> wrapped_lines;
+        if (wrap) {
+            wrapped_lines.reserve(raw_lines.size());
+            const bool use_indent = max_w > 4;
+            const size_t cont_w = static_cast<size_t>(use_indent ? (max_w - 2) : max_w);
+            for (const std::string& line : raw_lines) {
+                if (line.empty()) {
+                    wrapped_lines.emplace_back();
+                    continue;
+                }
+                if (line.size() <= static_cast<size_t>(max_w)) {
+                    wrapped_lines.push_back(line);
+                    continue;
+                }
+                wrapped_lines.push_back(line.substr(0, static_cast<size_t>(max_w)));
+                size_t pos = static_cast<size_t>(max_w);
+                while (pos < line.size()) {
+                    const size_t take = std::min(cont_w, line.size() - pos);
+                    if (use_indent) {
+                        wrapped_lines.push_back("  " + line.substr(pos, take));
+                    } else {
+                        wrapped_lines.push_back(line.substr(pos, take));
+                    }
+                    pos += take;
+                }
+            }
+        }
+
+        const std::vector<std::string>& view_lines = wrap ? wrapped_lines : raw_lines;
+        const int max_scroll = std::max(0, static_cast<int>(view_lines.size()) - body_h);
         if (follow) scroll = max_scroll;
         else scroll = std::clamp(scroll, 0, max_scroll);
+
+        int max_h_scroll = 0;
+        if (!wrap) {
+            size_t max_len = 0;
+            for (int i = 0; i < body_h && (scroll + i) < static_cast<int>(view_lines.size()); ++i) {
+                max_len = std::max(max_len, view_lines[static_cast<size_t>(scroll + i)].size());
+            }
+            if (max_len > static_cast<size_t>(max_w)) {
+                max_h_scroll = static_cast<int>(max_len - static_cast<size_t>(max_w));
+            }
+            h_scroll = std::clamp(h_scroll, 0, max_h_scroll);
+        } else {
+            h_scroll = 0;
+        }
 
         ::erase();
         if (use_color) ::attron(COLOR_PAIR(kColorHeader) | A_BOLD);
         ::mvprintw(0, 1, "%s",
-                   clip_text("navisalt — Server Logs (" + log_path + ")", cols - 2).c_str());
+                   clip_text("navisalt — Server Logs (" + log_path + ")", max_w).c_str());
         if (use_color) ::attroff(COLOR_PAIR(kColorHeader) | A_BOLD);
         draw_hline(1, cols);
 
-        if (lines.empty()) {
+        if (view_lines.empty()) {
             ::mvprintw(2, 2, "(log file is empty)");
         } else {
-            for (int i = 0; i < body_h && (scroll + i) < static_cast<int>(lines.size()); ++i) {
-                ::mvprintw(2 + i, 1, "%s",
-                           clip_text(lines[static_cast<size_t>(scroll + i)], cols - 2).c_str());
+            for (int i = 0; i < body_h && (scroll + i) < static_cast<int>(view_lines.size()); ++i) {
+                const std::string& line = view_lines[static_cast<size_t>(scroll + i)];
+                if (wrap) {
+                    ::mvprintw(2 + i, 1, "%s", line.c_str());
+                } else {
+                    const size_t off = static_cast<size_t>(h_scroll);
+                    const std::string slice =
+                        (off < line.size()) ? line.substr(off, static_cast<size_t>(max_w)) : "";
+                    ::mvprintw(2 + i, 1, "%s", slice.c_str());
+                }
             }
         }
 
         draw_hline(rows - 2, cols);
         ::attron(A_BOLD);
-        const std::string bar =
-            std::string("[Up/Down/PgUp/PgDn] Scroll   [f] Follow: ") + (follow ? "ON" : "OFF") +
-            "   [Esc/Enter/q] Back";
-        ::mvprintw(rows - 1, 1, "%s", clip_text(bar, cols - 2).c_str());
+        std::string bar =
+            std::string("[Up/Down/PgUp/PgDn] Scroll   [g/G] Top/End   [w] Wrap: ") +
+            (wrap ? "ON" : "OFF");
+        if (!wrap) {
+            bar += " (X+" + std::to_string(h_scroll) + ")   [Left/Right] Pan";
+        }
+        bar += std::string("   [f] Follow: ") + (follow ? "ON" : "OFF") + "   [Esc/Enter/q] Back";
+        ::mvprintw(rows - 1, 1, "%s", clip_text(bar, max_w).c_str());
         ::attroff(A_BOLD);
         ::refresh();
 
@@ -1527,6 +1585,31 @@ void view_logs_modal(const std::string& log_path, bool use_color) {
         } else if (ch == KEY_NPAGE) {
             follow = false;
             scroll += body_h;
+        } else if (ch == KEY_LEFT || ch == 'h') {
+            if (!wrap) h_scroll = std::max(0, h_scroll - 8);
+        } else if (ch == KEY_RIGHT || ch == 'l') {
+            if (!wrap) h_scroll += 8;
+        } else if (ch == 'g') {
+            follow = false;
+            scroll = 0;
+        } else if (ch == 'G') {
+            follow = true;
+        } else if (ch == KEY_HOME || ch == '0') {
+            if (!wrap) {
+                h_scroll = 0;
+            } else {
+                follow = false;
+                scroll = 0;
+            }
+        } else if (ch == KEY_END || ch == '$') {
+            if (!wrap) {
+                h_scroll = max_h_scroll;
+            } else {
+                follow = true;
+            }
+        } else if (ch == 'w') {
+            wrap = !wrap;
+            h_scroll = 0;
         } else if (ch == 'f') {
             follow = !follow;
         } else if (ch == 27 || ch == 'q' || ch == '\n' || ch == '\r' || ch == KEY_ENTER) {
