@@ -1,0 +1,231 @@
+#pragma once
+// Turbo MTP (K=3) confidence-gated drafting controller, SAM fallback, telemetry,
+// and lossless greedy / stochastic speculative verifiers.
+
+#include "sam_speculator.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <random>
+
+namespace navisalt::spec {
+
+struct TurboMtpConfig {
+    int k_max = 3;
+    float conf_k1 = 0.35f;
+    float conf_k2 = 0.65f;
+    float conf_k3 = 0.65f;
+    int sam_first_batch = 4;
+    bool sam_enabled = true;
+    bool mtp_enabled = true;
+};
+
+struct DraftBatch {
+    int32_t tokens[8]{};
+    float probs[8]{};
+    int count = 0;
+    enum Source { NONE = 0, SAM = 1, MTP = 2 };
+    Source source = NONE;
+};
+
+struct SpecTelemetry {
+    uint64_t d1_proposed = 0, d1_accepted = 0;
+    uint64_t d2_proposed = 0, d2_accepted = 0;
+    uint64_t d3_proposed = 0, d3_accepted = 0;
+    uint64_t suf_proposed = 0, suf_accepted = 0;
+    uint64_t total_steps = 0;
+    uint64_t total_emitted_tokens = 0;
+
+    double accept_rate(int k) const noexcept {
+        switch (k) {
+            case 1: return d1_proposed ? static_cast<double>(d1_accepted) / static_cast<double>(d1_proposed) : 0.0;
+            case 2: return d2_proposed ? static_cast<double>(d2_accepted) / static_cast<double>(d2_proposed) : 0.0;
+            case 3: return d3_proposed ? static_cast<double>(d3_accepted) / static_cast<double>(d3_proposed) : 0.0;
+            default: return 0.0;
+        }
+    }
+
+    double tokens_per_step() const noexcept {
+        return total_steps ? static_cast<double>(total_emitted_tokens) / static_cast<double>(total_steps) : 0.0;
+    }
+};
+
+class TurboMtpController {
+public:
+    TurboMtpConfig config;
+    SpecTelemetry telemetry;
+
+    TurboMtpController() = default;
+    explicit TurboMtpController(const TurboMtpConfig& cfg) : config(cfg) {}
+
+    // Proposes the best draft batch for the current history. MTP candidates are
+    // confidence-gated in order (k1 >= conf_k1, k2 >= conf_k2, k3 >= conf_k3) and
+    // chaining stops at the first gate miss. If MTP yields no token and SAM is
+    // enabled, falls back to active-history suffix lookup then the optional SAM.
+    DraftBatch propose(const int32_t* history, int hist_len,
+                       const int32_t* mtp_tokens = nullptr,
+                       const float* mtp_confs = nullptr, int mtp_n = 0,
+                       const SuffixAutomaton* sam = nullptr) {
+        DraftBatch batch;
+        if (config.mtp_enabled && mtp_tokens && mtp_confs && mtp_n > 0) {
+            batch = propose_mtp(mtp_tokens, mtp_confs, mtp_n);
+        }
+        if (batch.count == 0 && config.sam_enabled) {
+            batch = propose_sam(history, hist_len, sam);
+        }
+
+        if (batch.source == DraftBatch::MTP) {
+            if (batch.count >= 1) ++telemetry.d1_proposed;
+            if (batch.count >= 2) ++telemetry.d2_proposed;
+            if (batch.count >= 3) ++telemetry.d3_proposed;
+        } else if (batch.source == DraftBatch::SAM) {
+            telemetry.suf_proposed += static_cast<uint64_t>(batch.count);
+        }
+        return batch;
+    }
+
+    // Records verification outcome for a proposed batch: accepted draft tokens plus
+    // the guaranteed bonus token emitted from the target model.
+    void record_accept(const DraftBatch& batch, int accepted_tokens) {
+        int accepted = accepted_tokens;
+        if (accepted < 0) accepted = 0;
+        if (accepted > batch.count) accepted = batch.count;
+        if (batch.source == DraftBatch::MTP) {
+            if (accepted >= 1) ++telemetry.d1_accepted;
+            if (accepted >= 2) ++telemetry.d2_accepted;
+            if (accepted >= 3) ++telemetry.d3_accepted;
+        } else if (batch.source == DraftBatch::SAM) {
+            telemetry.suf_accepted += static_cast<uint64_t>(accepted);
+        }
+        ++telemetry.total_steps;
+        telemetry.total_emitted_tokens += static_cast<uint64_t>(accepted + 1);
+    }
+
+    void reset_telemetry() noexcept { telemetry = SpecTelemetry{}; }
+
+private:
+    DraftBatch propose_mtp(const int32_t* tokens, const float* confs, int n) const {
+        DraftBatch b;
+        const int limit = std::min(std::min(n, config.k_max), 3);
+        for (int i = 0; i < limit && i < 8; ++i) {
+            const float gate = (i == 0) ? config.conf_k1
+                              : (i == 1) ? config.conf_k2
+                                         : config.conf_k3;
+            const float p = confs[i];
+            if (!(p >= gate)) break; // stop at first gate miss
+            b.tokens[i] = tokens[i];
+            b.probs[i] = p;
+            ++b.count;
+        }
+        if (b.count > 0) b.source = DraftBatch::MTP;
+        return b;
+    }
+
+    DraftBatch propose_sam(const int32_t* history, int hist_len,
+                           const SuffixAutomaton* sam) const {
+        DraftBatch b;
+        if (!history || hist_len <= 0) return b;
+        const int max_out = std::clamp(config.sam_first_batch, 1, 8);
+        const int qlen = std::min(12, hist_len);
+        const int32_t* qtail = history + (hist_len - qlen);
+        int n = suffix_lookup_avx2(history, hist_len, qtail, qlen, max_out, b.tokens,
+                                   3, 12);
+        if (n <= 0 && sam) {
+            n = sam->propose(qtail, qlen, max_out, b.tokens, 3);
+        }
+        if (n > 0) {
+            b.count = n;
+            for (int i = 0; i < n; ++i) b.probs[i] = 1.0f;
+            b.source = DraftBatch::SAM;
+        }
+        return b;
+    }
+};
+
+// Greedy speculative verification. draft[0..draft_count) is compared against
+// target_greedy[0..target_count). Returns emitted token count (accepted + 1),
+// writes the guaranteed emitted tokens to out_tokens when non-null, and the
+// accepted draft prefix length to out_accepted when non-null.
+inline int verify_greedy(const int32_t* draft, int draft_count,
+                         const int32_t* target_greedy, int target_count,
+                         int32_t* out_tokens = nullptr,
+                         int* out_accepted = nullptr) noexcept {
+    if (out_accepted) *out_accepted = 0;
+    if (!target_greedy || target_count <= 0) return 0;
+    int max_draft = std::min(draft_count, target_count - 1);
+    if (max_draft < 0) max_draft = 0;
+    int accepted = 0;
+    if (draft) {
+        while (accepted < max_draft && draft[accepted] == target_greedy[accepted]) {
+            ++accepted;
+        }
+    }
+    if (out_accepted) *out_accepted = accepted;
+    if (out_tokens) {
+        for (int i = 0; i <= accepted; ++i) out_tokens[i] = target_greedy[i];
+    }
+    return accepted + 1;
+}
+
+inline double uniform01(std::mt19937_64& rng) noexcept {
+    return static_cast<double>(rng() >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// Exact speculative rejection sampling for one drafted token. Accepts with
+// probability min(1, p_target[d] / p_draft[d]); on rejection resamples from
+// normalized max(0, p_target - p_draft). Preserves the target distribution.
+inline int32_t verify_stochastic(int32_t draft_token,
+                                 const float* p_target,
+                                 const float* p_draft,
+                                 int vocab,
+                                 std::mt19937_64& rng) noexcept {
+    if (!p_target || !p_draft || vocab <= 0) return 0;
+
+    const bool valid_draft = draft_token >= 0 && draft_token < vocab;
+    const double q = valid_draft ? static_cast<double>(p_draft[draft_token]) : 0.0;
+    const double p = valid_draft ? static_cast<double>(p_target[draft_token]) : 0.0;
+    if (q > 0.0) {
+        const double accept_prob = std::min(1.0, p / q);
+        if (uniform01(rng) < accept_prob) return draft_token;
+    }
+
+    double residual_sum = 0.0;
+    for (int v = 0; v < vocab; ++v) {
+        const double diff = static_cast<double>(p_target[v]) -
+                            static_cast<double>(p_draft[v]);
+        if (diff > 0.0) residual_sum += diff;
+    }
+    if (residual_sum > 0.0) {
+        const double r = uniform01(rng) * residual_sum;
+        double acc = 0.0;
+        int last_positive = -1;
+        for (int v = 0; v < vocab; ++v) {
+            const double diff = static_cast<double>(p_target[v]) -
+                                static_cast<double>(p_draft[v]);
+            if (diff <= 0.0) continue;
+            last_positive = v;
+            acc += diff;
+            if (r < acc) return static_cast<int32_t>(v);
+        }
+        if (last_positive >= 0) return static_cast<int32_t>(last_positive);
+    }
+
+    // Fallback (equal distributions): sample directly from p_target.
+    double total = 0.0;
+    for (int v = 0; v < vocab; ++v) {
+        if (p_target[v] > 0.0f) total += static_cast<double>(p_target[v]);
+    }
+    if (total <= 0.0) return 0;
+    const double r = uniform01(rng) * total;
+    double acc = 0.0;
+    int last_positive = 0;
+    for (int v = 0; v < vocab; ++v) {
+        if (p_target[v] <= 0.0f) continue;
+        last_positive = v;
+        acc += static_cast<double>(p_target[v]);
+        if (r < acc) return static_cast<int32_t>(v);
+    }
+    return static_cast<int32_t>(last_positive);
+}
+
+} // namespace navisalt::spec
