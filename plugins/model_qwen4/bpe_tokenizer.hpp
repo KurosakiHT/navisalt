@@ -66,16 +66,27 @@ public:
         static const char* const kSpecials[5] = {
             "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"
         };
+        struct ValidSpecial {
+            std::string_view text;
+            int32_t id;
+        };
+        std::array<ValidSpecial, 5> specials{};
+        size_t special_count = 0;
+        for (const char* sp : kSpecials) {
+            auto it = token_to_id.find(sp);
+            if (it != token_to_id.end()) {
+                specials[special_count++] = {sp, it->second};
+            }
+        }
         EncodeScratch ws;
         size_t pos = 0;
         while (pos < view.size()) {
             bool matched_special = false;
-            for (const char* sp : kSpecials) {
-                const size_t slen = std::strlen(sp);
-                if (view.compare(pos, slen, sp) == 0) {
-                    auto it = token_to_id.find(sp);
-                    if (it != token_to_id.end()) ids.push_back(it->second);
-                    pos += slen;
+            for (size_t i = 0; i < special_count; ++i) {
+                const ValidSpecial& sp = specials[i];
+                if (view.compare(pos, sp.text.size(), sp.text) == 0) {
+                    ids.push_back(sp.id);
+                    pos += sp.text.size();
                     matched_special = true;
                     break;
                 }
@@ -83,8 +94,8 @@ public:
             if (matched_special) continue;
 
             size_t next_sp = view.size();
-            for (const char* sp : kSpecials) {
-                const size_t found = view.find(sp, pos);
+            for (size_t i = 0; i < special_count; ++i) {
+                const size_t found = view.find(specials[i].text, pos);
                 if (found != std::string_view::npos && found < next_sp) next_sp = found;
             }
             pretokenize_qwen_segment(view, pos, next_sp, ws.pieces);
