@@ -572,6 +572,205 @@ uint16_t host_float_to_half(float f) {
     }
     return uint16_t(sign | (uint32_t(he) << 10) | hm);
 }
+
+// Draft-only shortlist over the LM head. Weights are packed once as the sign
+// of each Q8_0 byte (scale is positive); each step ranks all rows by sign
+// agreement with the draft hidden state, keeps the top shortlist, then
+// reranks those rows with the exact Q8_0 dot product.
+__global__ void lm_prepare_kernel(const float *x, unsigned *xsign, int *histogram, int dim) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i <= dim)
+        histogram[i] = 0;
+    if (i < dim) {
+        unsigned mask = __ballot(x[i] >= 0.f);
+        if (!(i % 32))
+            xsign[i / 32] = mask;
+    }
+}
+__global__ void lm_sign_kernel(const uint8_t *w, unsigned *sign, int vocab, int words) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= vocab)
+        return;
+    const uint8_t *rp = w + size_t(row) * words * 34;
+    for (int b = 0; b < words; b++) {
+        unsigned mask = __ballot((rp[b * 34 + 2 + lane] & 0x80) == 0);
+        if (!lane)
+            sign[size_t(row) * words + b] = mask;
+    }
+}
+__global__ void lm_rank_kernel(const unsigned *xsign, const unsigned *sign, int *similarity,
+                               int *histogram, int vocab, int words) {
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    for (int row = blockIdx.x * (blockDim.x / 32) + warp; row < vocab; row += gridDim.x * (blockDim.x / 32)) {
+        const unsigned *w = sign + size_t(row) * words;
+        int sim = 0;
+        for (int j = lane; j < words; j += 32)
+            sim += __popc(~(w[j] ^ xsign[j]));
+        for (int d = 16; d; d >>= 1)
+            sim += __shfl_down(sim, d, 32);
+        if (!lane) {
+            similarity[row] = sim;
+            atomicAdd(histogram + sim, 1);
+        }
+    }
+}
+__global__ void lm_cutoff_kernel(int *state, const int *histogram, int dim, int k) {
+    __shared__ int warp_prefix[8];
+    int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    int chunk = (dim + 1 + 255) / 256;
+    int hi = dim - t * chunk, lo = max(0, hi - chunk + 1);
+    int sum = 0;
+    if (hi >= 0)
+        for (int b = hi; b >= lo; b--)
+            sum += histogram[b];
+    int v = sum;
+    for (int d = 1; d < 32; d <<= 1) {
+        int x = __shfl_up(v, d, 32);
+        if (lane >= d)
+            v += x;
+    }
+    if (lane == 31)
+        warp_prefix[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        int wv = warp_prefix[lane];
+        for (int d = 1; d < 8; d <<= 1) {
+            int x = __shfl_up(wv, d, 8);
+            if (lane >= d)
+                wv += x;
+        }
+        warp_prefix[lane] = wv;
+    }
+    __syncthreads();
+    int exclusive = v - sum + (warp ? warp_prefix[warp - 1] : 0);
+    if (exclusive < k && exclusive + sum >= k) {
+        int above = exclusive, h = hi;
+        while (h > lo && above + histogram[h] < k)
+            above += histogram[h--];
+        state[0] = h;
+        state[1] = above;
+        state[2] = 0;
+    }
+}
+__global__ void lm_count_ties_kernel(const int *similarity, const int *state, int *offsets,
+                                     int vocab) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    int count = __syncthreads_count(i < vocab && similarity[i] == state[0]);
+    if (!threadIdx.x)
+        offsets[blockIdx.x] = count;
+}
+__global__ void lm_prefix_kernel(int *state, int *offsets, int blocks) {
+    __shared__ int warp_totals[32];
+    int t = threadIdx.x, lane = t % 32, warp = t / 32;
+    int v = t < blocks ? offsets[t] : 0;
+    int inc = v;
+    for (int d = 1; d < 32; d <<= 1) {
+        int x = __shfl_up(inc, d, 32);
+        if (lane >= d)
+            inc += x;
+    }
+    if (lane == 31)
+        warp_totals[warp] = inc;
+    __syncthreads();
+    if (warp == 0) {
+        int wv = warp_totals[lane];
+        for (int d = 1; d < 32; d <<= 1) {
+            int x = __shfl_up(wv, d, 32);
+            if (lane >= d)
+                wv += x;
+        }
+        warp_totals[lane] = wv;
+    }
+    __syncthreads();
+    int excl = inc - v + (warp ? warp_totals[warp - 1] : 0) + state[1];
+    if (t < blocks)
+        offsets[t] = excl;
+}
+__global__ void lm_select_kernel(const int *similarity, int *offsets, int *state, unsigned *ids,
+                                 int vocab, int k) {
+    __shared__ int counts[8];
+    int t = threadIdx.x, i = blockIdx.x * 256 + t, lane = t % 32;
+    int sim = i < vocab ? similarity[i] : -1;
+    int threshold = state[0];
+    unsigned mask = __ballot(sim == threshold);
+    if (!lane)
+        counts[t / 32] = __popc(mask);
+    __syncthreads();
+    if (sim > threshold)
+        ids[atomicAdd(&state[2], 1)] = i;
+    if (sim == threshold) {
+        int slot = offsets[blockIdx.x] + __popc(mask & ((1u << lane) - 1));
+        for (int j = 0; j < t / 32; j++)
+            slot += counts[j];
+        if (slot < k)
+            ids[slot] = i;
+    }
+}
+__global__ void lm_rerank_kernel(const uint8_t *w, const float *x, const unsigned *ids, float *scores,
+                                 int k, int blocks) {
+    int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (i >= k)
+        return;
+    const uint8_t *row = w + size_t(ids[i]) * blocks * 34;
+    float sum = 0;
+#pragma unroll 4
+    for (int b = 0; b < blocks; b++, row += 34)
+        sum += __half2float(*reinterpret_cast<const __half *>(row)) * int8_t(row[2 + lane]) *
+               x[32 * b + lane];
+    sum = wave_sum(sum);
+    if (!lane)
+        scores[i] = sum;
+}
+__global__ void lm_result_kernel(const unsigned *ids, const float *scores, int k,
+                                 NavisaltMtpResult *result) {
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    __shared__ double sd[256];
+    __shared__ float peak_s;
+    int t = threadIdx.x;
+    float best = -INFINITY;
+    int id = 0x7fffffff;
+    for (int i = t; i < k; i += 256) {
+        float v = scores[i];
+        if (v > best || (v == best && int(ids[i]) < id)) {
+            best = v;
+            id = int(ids[i]);
+        }
+    }
+    sv[t] = best;
+    si[t] = id;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s) {
+            float ov = sv[t + s];
+            int oi = si[t + s];
+            if (ov > sv[t] || (ov == sv[t] && oi < si[t])) {
+                sv[t] = ov;
+                si[t] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (!t) {
+        int tok = isfinite(sv[0]) ? si[0] : -1;
+        result->token = tok;
+        peak_s = tok >= 0 ? sv[0] : 0.f;
+    }
+    __syncthreads();
+    float peak = peak_s;
+    double sum = 0;
+    for (int i = t; i < k; i += 256)
+        sum += (double)expf(scores[i] - peak);
+    sd[t] = sum;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (t < s)
+            sd[t] += sd[t + s];
+        __syncthreads();
+    }
+    if (!t)
+        result->conf = sd[0] > 0 ? float(1.0 / sd[0]) : 0.f;
+}
 } // namespace
 
 int navisalt_mtp_pack_q4_host(const uint8_t *src_q8, uint8_t *dst_q4, size_t nblocks) {
@@ -741,5 +940,40 @@ int navisalt_mtp_argmax_conf(void *stream, const float *logits, int vocab, Navis
     if (!stream || !logits || !result || vocab <= 0)
         return hipErrorInvalidValue;
     argmax_conf_kernel<<<1, 1024, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, vocab, result);
+    return hipGetLastError();
+}
+int navisalt_mtp_head_pack(void *stream, const void *lm_q8, NavisaltMtpHead *h, int vocab, int dim) {
+    if (!stream || !lm_q8 || !h || !h->sign || vocab <= 0 || dim <= 0 || dim > NAVISALT_MTP_H ||
+        dim % 32)
+        return hipErrorInvalidValue;
+    lm_sign_kernel<<<(vocab + 7) / 8, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(
+        static_cast<const uint8_t *>(lm_q8), h->sign, vocab, dim / 32);
+    return hipGetLastError();
+}
+int navisalt_mtp_head_run(void *stream, const float *x, const void *lm_q8, const NavisaltMtpHead *h,
+                          int vocab, int dim, NavisaltMtpResult *result) {
+    if (!stream || !x || !lm_q8 || !h || !result || vocab <= 0 || dim <= 0 || dim > NAVISALT_MTP_H ||
+        dim % 32 || !h->sign || !h->xsign || !h->histogram || !h->similarity || !h->offsets ||
+        !h->state || !h->ids || !h->scores || vocab > 262144 || h->shortlist <= 0 ||
+        h->shortlist > vocab)
+        return hipErrorInvalidValue;
+    auto s = reinterpret_cast<hipStream_t>(stream);
+    int words = dim / 32, k = h->shortlist, blocks = (vocab + 255) / 256;
+    lm_prepare_kernel<<<(dim + 256) / 256, 256, 0, s>>>(x, h->xsign, h->histogram, dim);
+    TRY(hipGetLastError());
+    lm_rank_kernel<<<1024, 256, 0, s>>>(h->xsign, h->sign, h->similarity, h->histogram, vocab, words);
+    TRY(hipGetLastError());
+    lm_cutoff_kernel<<<1, 256, 0, s>>>(h->state, h->histogram, dim, k);
+    TRY(hipGetLastError());
+    lm_count_ties_kernel<<<blocks, 256, 0, s>>>(h->similarity, h->state, h->offsets, vocab);
+    TRY(hipGetLastError());
+    lm_prefix_kernel<<<1, 1024, 0, s>>>(h->state, h->offsets, blocks);
+    TRY(hipGetLastError());
+    lm_select_kernel<<<blocks, 256, 0, s>>>(h->similarity, h->offsets, h->state, h->ids, vocab, k);
+    TRY(hipGetLastError());
+    lm_rerank_kernel<<<(k + 7) / 8, 256, 0, s>>>(static_cast<const uint8_t *>(lm_q8), x, h->ids,
+                                                h->scores, k, words);
+    TRY(hipGetLastError());
+    lm_result_kernel<<<1, 256, 0, s>>>(h->ids, h->scores, k, result);
     return hipGetLastError();
 }
