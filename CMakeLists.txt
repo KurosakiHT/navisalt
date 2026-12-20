@@ -130,3 +130,9 @@ target_compile_definitions(test_cli_serve PRIVATE NAVISALT_BIN="$<TARGET_FILE:na
 add_test(NAME test_cli_serve COMMAND test_cli_serve)
 add_subdirectory(plugins/hip_a2)
 add_subdirectory(plugins/qwen4_real)
+
+if(NAVISALT_HIPCC)
+    target_link_libraries(navisalt PRIVATE navisalt_qwen4_real)
+    target_compile_definitions(navisalt PRIVATE NAVISALT_HAS_QWEN4_REAL=1)
+    target_include_directories(navisalt PRIVATE plugins/qwen4_real)
+endif()

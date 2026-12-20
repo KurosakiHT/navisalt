@@ -7,6 +7,10 @@
 #include "navisalt/hardware_probe.hpp"
 #include "navisalt/plugin_registry.hpp"
 
+#ifdef NAVISALT_HAS_QWEN4_REAL
+#include "qwen4_real_runtime.hpp"
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -17,6 +21,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -74,7 +79,8 @@ void print_usage() {
               << "  navisalt info [--plugin-dir <dir>]\n"
               << "  navisalt calibrate [--plugin-dir <dir>] [--model <dir>] [--reserve-mib <N>] [--out <file>]\n"
               << "  navisalt inspect-model <path-to-gguf-or-dir>\n"
-              << "  navisalt serve [--host <ip>] [--port <N>] [--model <dir>] [--max-slots <N>] [--max-queue <N>] [--kv-blocks <N>]\n";
+              << "  navisalt serve [--host <ip>] [--port <N>] [--model <dir>] [--max-slots <N>] [--max-queue <N>] [--kv-blocks <N>]\n"
+              << "                 [--max-seq <N>] [--reserve-mib <N>] [--threads <N>] [--no-think] [--sieve]\n";
 }
 
 int cmd_info(const std::string& plugin_dir) {
@@ -242,7 +248,8 @@ int count_tokens(const std::string& text) {
 }
 
 int cmd_serve(const std::string& host, int port, const std::string& model_dir,
-              int max_slots, size_t max_queue, const navisalt::serving::KvPoolConfig& kv_cfg) {
+              int max_slots, size_t max_queue, const navisalt::serving::KvPoolConfig& kv_cfg,
+              int max_seq, int reserve_mib, int threads, bool no_think, bool use_sieve) {
     const std::string model_id = model_id_from_dir(model_dir);
     navisalt::serving::Int8KvPool kv_pool(kv_cfg);
     navisalt::serving::SlotScheduler scheduler(max_slots, max_queue, &kv_pool);
@@ -250,6 +257,37 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
     std::mutex serve_mu;
     uint64_t next_req_id = 1;
     uint64_t tick = 1;
+
+#ifdef NAVISALT_HAS_QWEN4_REAL
+    std::mutex runtime_mu;
+    std::unique_ptr<navisalt::qwen4::Qwen4RealRuntime> real_runtime;
+    if (!model_dir.empty()) {
+        try {
+            navisalt::qwen4::RealRunConfig cfg;
+            cfg.model_dir = expand_home(model_dir);
+            cfg.max_seq = max_seq;
+            cfg.vram_reserve_mib = reserve_mib;
+            cfg.threads = threads;
+            cfg.use_sieve_lm_head = use_sieve;
+            cfg.no_think = no_think;
+            real_runtime = std::make_unique<navisalt::qwen4::Qwen4RealRuntime>(cfg);
+            navisalt::qwen4::RealRunStats warmup;
+            real_runtime->generate("hello", 1, 0.0f, false, nullptr, &warmup, false);
+            std::cout << "navisalt real runtime ready: model_dir=" << cfg.model_dir
+                      << " vram_experts_per_layer=" << warmup.vram_experts_per_layer
+                      << " vm_swap_kb=" << warmup.vm_swap_kb << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << "error: failed to load real model runtime: " << e.what() << "\n";
+            return 1;
+        }
+    }
+#else
+    (void)max_seq;
+    (void)reserve_mib;
+    (void)threads;
+    (void)no_think;
+    (void)use_sieve;
+#endif
 
     navisalt::GenerateFn gen_fn =
         [&](const navisalt::ChatRequest& req,
@@ -272,6 +310,45 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             return false;
         }
 
+        bool ok = true;
+#ifdef NAVISALT_HAS_QWEN4_REAL
+        if (real_runtime) {
+            std::string generated;
+            navisalt::qwen4::RealRunStats stats;
+            const int n_predict = req.max_tokens > 0 ? req.max_tokens : 1;
+            {
+                std::lock_guard<std::mutex> runtime_lock(runtime_mu);
+                try {
+                    real_runtime->generate(req.prompt, n_predict, req.temperature, false, &generated,
+                                           &stats, false);
+                } catch (const std::exception& e) {
+                    std::cerr << "error: real generation failed: " << e.what() << "\n";
+                    scheduler.complete_slot(slot.slot_id, tick++, false);
+                    return false;
+                }
+            }
+            const int prompt_tok = stats.prefill_tokens > 0 ? stats.prefill_tokens : prompt_tokens;
+            const int completion_tok = generated.empty() ? 0 : stats.decode_tokens + 1;
+            if (!generated.empty()) {
+                navisalt::GenerationChunk chunk;
+                chunk.text = generated;
+                chunk.prompt_tokens = prompt_tok;
+                chunk.completion_tokens = completion_tok;
+                chunk.stop_reason = "stop";
+                ok = !emit || emit(chunk);
+            }
+            if (ok) {
+                navisalt::GenerationChunk last;
+                last.done = true;
+                last.prompt_tokens = prompt_tok;
+                last.completion_tokens = completion_tok;
+                last.stop_reason = "stop";
+                ok = !emit || emit(last);
+            }
+            scheduler.complete_slot(slot.slot_id, tick++, false);
+            return ok;
+        }
+#endif
         const std::string first_text =
             "navisalt Phase 4 HTTP/scheduler loop response (model=" + model_id +
             ", slot=" + std::to_string(slot.slot_id) + "). ";
@@ -286,7 +363,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
         first.prompt_tokens = prompt_tokens;
         first.completion_tokens = completion_tokens;
         first.stop_reason = "stop";
-        bool ok = !emit || emit(first);
+        ok = !emit || emit(first);
 
         if (ok) {
             navisalt::GenerationChunk last;
@@ -399,6 +476,11 @@ int main(int argc, char** argv) {
         std::string serve_model_dir;
         int max_slots = 4;
         size_t max_queue = 64;
+        int max_seq = 2048;
+        int reserve_mib = 512;
+        int threads = 6;
+        bool no_think = false;
+        bool use_sieve = false;
         navisalt::serving::KvPoolConfig kv_cfg;
         kv_cfg.total_blocks = 256;
         for (int i = 2; i < argc; ++i) {
@@ -411,8 +493,14 @@ int main(int argc, char** argv) {
                 max_queue = static_cast<size_t>(std::stoull(argv[++i]));
             else if (arg == "--kv-blocks" && i + 1 < argc)
                 kv_cfg.total_blocks = std::stoi(argv[++i]);
+            else if (arg == "--max-seq" && i + 1 < argc) max_seq = std::stoi(argv[++i]);
+            else if (arg == "--reserve-mib" && i + 1 < argc) reserve_mib = std::stoi(argv[++i]);
+            else if (arg == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);
+            else if (arg == "--no-think") no_think = true;
+            else if (arg == "--sieve") use_sieve = true;
         }
-        return cmd_serve(host, port, serve_model_dir, max_slots, max_queue, kv_cfg);
+        return cmd_serve(host, port, serve_model_dir, max_slots, max_queue, kv_cfg, max_seq,
+                         reserve_mib, threads, no_think, use_sieve);
     }
     print_usage();
     return 1;
