@@ -33,6 +33,9 @@ int main() {
 
     NavisaltBackendCaps gcaps{};
     if (gpu_p->as_backend()->get_caps(gctx, &gcaps) != 0) return fail("get_caps failed");
+    if (gpu_p->as_backend()->gemv_q8_0) {
+        return fail("rdna2_vk must not advertise unimplemented gemv_q8_0");
+    }
     std::printf("GPU backend: %s (vendor=0x%x, vram=%.2f GiB, dp4a=%u, max_buf=%llu)\n",
                 gcaps.device_name,
                 gcaps.vendor_id,

@@ -172,6 +172,14 @@ bool ExpertFrequencyTracker::save_profile(const std::string& path) const {
             out.write(reinterpret_cast<const char*>(hits_.data()),
                       static_cast<std::streamsize>(hits_.size() * sizeof(uint32_t)));
         }
+        if (!ema_.empty()) {
+            out.write(reinterpret_cast<const char*>(ema_.data()),
+                      static_cast<std::streamsize>(ema_.size() * sizeof(float)));
+        }
+        if (!resident_.empty()) {
+            out.write(reinterpret_cast<const char*>(resident_.data()),
+                      static_cast<std::streamsize>(resident_.size() * sizeof(uint8_t)));
+        }
         out.flush();
         if (!out) {
             std::error_code ec;
@@ -196,27 +204,51 @@ bool ExpertFrequencyTracker::load_profile(const std::string& path) {
 
     HotProfileHeader hdr;
     in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!in || hdr.magic != 0x50483451U || hdr.version != 1U ||
+    if (!in || hdr.magic != 0x50483451U ||
+        (hdr.version != 1U && hdr.version != 2U) ||
         hdr.n_layers != static_cast<uint32_t>(n_layers_) ||
         hdr.n_experts != static_cast<uint32_t>(n_experts_)) {
         return false;
     }
+    if (hdr.version == 1U && ema_alpha_ > 0.0f) {
+        return false;
+    }
 
     const size_t total = static_cast<size_t>(n_layers_) * static_cast<size_t>(n_experts_);
-    std::vector<uint32_t> loaded(total, 0U);
+    std::vector<uint32_t> loaded_hits(total, 0U);
+    std::vector<float> loaded_ema(total, 0.0f);
+    std::vector<uint8_t> loaded_resident(total, 0U);
     if (total > 0) {
-        in.read(reinterpret_cast<char*>(loaded.data()),
+        in.read(reinterpret_cast<char*>(loaded_hits.data()),
                 static_cast<std::streamsize>(total * sizeof(uint32_t)));
         if (!in || in.gcount() != static_cast<std::streamsize>(total * sizeof(uint32_t))) {
             return false;
         }
+        if (hdr.version == 2U) {
+            in.read(reinterpret_cast<char*>(loaded_ema.data()),
+                    static_cast<std::streamsize>(total * sizeof(float)));
+            if (!in || in.gcount() != static_cast<std::streamsize>(total * sizeof(float))) {
+                return false;
+            }
+            in.read(reinterpret_cast<char*>(loaded_resident.data()),
+                    static_cast<std::streamsize>(total * sizeof(uint8_t)));
+            if (!in || in.gcount() != static_cast<std::streamsize>(total * sizeof(uint8_t))) {
+                return false;
+            }
+            for (size_t i = 0; i < total; ++i) {
+                if (!std::isfinite(loaded_ema[i]) || loaded_resident[i] > 1U) return false;
+            }
+        } else {
+            for (size_t i = 0; i < total; ++i) {
+                loaded_ema[i] = static_cast<float>(loaded_hits[i]);
+            }
+        }
     }
+    if (hdr.version == 2U && in.peek() != std::char_traits<char>::eof()) return false;
 
-    hits_ = std::move(loaded);
-    ema_.resize(total);
-    for (size_t i = 0; i < total; ++i) {
-        ema_[i] = static_cast<float>(hits_[i]);
-    }
+    hits_ = std::move(loaded_hits);
+    ema_ = std::move(loaded_ema);
+    resident_ = std::move(loaded_resident);
     return true;
 }
 

@@ -55,10 +55,11 @@ bool test_tracker_and_profile() {
         uint32_t hdr[4]{};
         in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
         const uintmax_t file_bytes = std::filesystem::file_size(path);
-        if (!in || hdr[0] != 0x50483451U || hdr[1] != 1U || hdr[2] != 40U || hdr[3] != 256U) {
+        if (!in || hdr[0] != 0x50483451U || hdr[1] != 2U || hdr[2] != 40U || hdr[3] != 256U) {
             return fail("Q4HP header mismatch");
         }
-        if (file_bytes != sizeof(hdr) + 40ULL * 256ULL * sizeof(uint32_t)) {
+        if (file_bytes != sizeof(hdr) + 40ULL * 256ULL *
+                                          (sizeof(uint32_t) + sizeof(float) + sizeof(uint8_t))) {
             return fail("Q4HP file size mismatch");
         }
     }
@@ -69,16 +70,83 @@ bool test_tracker_and_profile() {
         loaded.hit_count(2, 42) != 7 || loaded.hit_count(0, 0) != 0) {
         return fail("profile round-trip hit mismatch");
     }
+    if (loaded.recent_score(2, 5) != tracker.recent_score(2, 5)) {
+        return fail("profile round-trip EMA mismatch for default tracker");
+    }
 
     ExpertFrequencyTracker wrong_shape(40, 128, 0.0f);
     if (wrong_shape.load_profile(path)) return fail("load_profile accepted wrong dimensions");
     {
         std::ofstream corrupt(path, std::ios::binary | std::ios::trunc);
-        const uint32_t bad[4] = {0x12345678U, 1U, 40U, 256U};
+        const uint32_t bad[4] = {0x12345678U, 2U, 40U, 256U};
         corrupt.write(reinterpret_cast<const char*>(bad), sizeof(bad));
     }
     ExpertFrequencyTracker corrupt_load(40, 256, 0.0f);
     if (corrupt_load.load_profile(path)) return fail("load_profile accepted corrupt magic");
+    {
+        std::ofstream old_format(path, std::ios::binary | std::ios::trunc);
+        const uint32_t v1[4] = {0x50483451U, 1U, 40U, 256U};
+        old_format.write(reinterpret_cast<const char*>(v1), sizeof(v1));
+        std::vector<uint32_t> old_hits(40U * 256U, 0U);
+        old_hits[2U * 256U + 5U] = 7U;
+        old_format.write(reinterpret_cast<const char*>(old_hits.data()),
+                         static_cast<std::streamsize>(old_hits.size() * sizeof(uint32_t)));
+    }
+    ExpertFrequencyTracker old_load(40, 256, 0.0f);
+    if (!old_load.load_profile(path) || old_load.hit_count(2, 5) != 7) {
+        return fail("default tracker failed to load old v1 profile");
+    }
+    ExpertFrequencyTracker old_ema_load(40, 256, 0.25f);
+    if (old_ema_load.load_profile(path)) {
+        return fail("EMA tracker accepted old v1 profile");
+    }
+    {
+        std::ofstream unknown_version(path, std::ios::binary | std::ios::trunc);
+        const uint32_t v9[4] = {0x50483451U, 9U, 40U, 256U};
+        unknown_version.write(reinterpret_cast<const char*>(v9), sizeof(v9));
+    }
+    ExpertFrequencyTracker unknown_load(40, 256, 0.0f);
+    if (unknown_load.load_profile(path)) return fail("load_profile accepted unknown version");
+    if (!tracker.save_profile(path)) return fail("second save_profile failed");
+    {
+        std::ofstream truncate(path, std::ios::binary | std::ios::app);
+        truncate.write("x", 1);
+    }
+    ExpertFrequencyTracker trailing_load(40, 256, 0.0f);
+    if (trailing_load.load_profile(path)) return fail("load_profile accepted trailing corruption");
+    std::filesystem::resize_file(path, 64);
+    ExpertFrequencyTracker truncated_load(40, 256, 0.0f);
+    if (truncated_load.load_profile(path)) return fail("load_profile accepted truncated profile");
+
+    // Persist EMA and VRAM residency independently of cumulative hit counts.
+    ExpertFrequencyTracker ema_tracker(8, 16, 0.5f);
+    const int32_t old_hot[] = {1};
+    for (int i = 0; i < 8; ++i) ema_tracker.record_routing(1, old_hot, 1);
+    const int32_t new_hot[] = {2};
+    for (int i = 0; i < 4; ++i) ema_tracker.record_routing(1, new_hot, 1);
+    if (!(ema_tracker.recent_score(1, 2) > ema_tracker.recent_score(1, 1)) ||
+        ema_tracker.hit_count(1, 1) <= ema_tracker.hit_count(1, 2)) {
+        return fail("EMA test setup did not separate hits from recent score");
+    }
+    ema_tracker.set_vram_resident(1, {2, 3});
+    if (!ema_tracker.save_profile(path)) return fail("EMA save_profile failed");
+    ExpertFrequencyTracker ema_loaded(8, 16, 0.5f);
+    if (!ema_loaded.load_profile(path)) return fail("EMA load_profile failed");
+    if (ema_loaded.hit_count(1, 1) != 8 || ema_loaded.hit_count(1, 2) != 4 ||
+        std::fabs(ema_loaded.recent_score(1, 1) - ema_tracker.recent_score(1, 1)) > 1e-6f ||
+        std::fabs(ema_loaded.recent_score(1, 2) - ema_tracker.recent_score(1, 2)) > 1e-6f) {
+        return fail("profile round-trip EMA/hit mismatch");
+    }
+    if (!ema_loaded.is_vram_resident(1, 2) || !ema_loaded.is_vram_resident(1, 3) ||
+        ema_loaded.is_vram_resident(1, 1)) {
+        return fail("profile round-trip residency mismatch");
+    }
+    const ExpertPlacementPlan ema_plan = ema_loaded.plan_tiering(1, 1, 0);
+    if (!ema_plan.is_vram[2] || ema_plan.pending_swaps.size() != 1 ||
+        ema_plan.pending_swaps[0].evict_eid != 3 ||
+        ema_plan.pending_swaps[0].promote_eid != ExpertPlacementPlan::kNoExpert) {
+        return fail("loaded EMA/residency did not drive tiering plan");
+    }
     std::error_code ec;
     std::filesystem::remove(path, ec);
 

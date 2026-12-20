@@ -10,7 +10,7 @@ namespace navisalt::moe {
 
 struct HotProfileHeader {
     uint32_t magic = 0x50483451U; // "Q4HP"
-    uint32_t version = 1U;
+    uint32_t version = 2U;
     uint32_t n_layers = 0;
     uint32_t n_experts = 0;
 };
