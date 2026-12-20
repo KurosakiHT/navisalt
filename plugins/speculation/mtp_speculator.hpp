@@ -67,13 +67,13 @@ public:
     DraftBatch propose(const int32_t* history, int hist_len,
                        const int32_t* mtp_tokens = nullptr,
                        const float* mtp_confs = nullptr, int mtp_n = 0,
-                       const SuffixAutomaton* sam = nullptr) {
+                       const SuffixAutomaton* sam = nullptr, int sam_min_match = 3) {
         DraftBatch batch;
         if (config.mtp_enabled && mtp_tokens && mtp_confs && mtp_n > 0) {
             batch = propose_mtp(mtp_tokens, mtp_confs, mtp_n);
         }
         if (batch.count == 0 && config.sam_enabled) {
-            batch = propose_sam(history, hist_len, sam);
+            batch = propose_sam(history, hist_len, sam, sam_min_match);
         }
 
         if (batch.source == DraftBatch::MTP) {
@@ -124,16 +124,17 @@ private:
     }
 
     DraftBatch propose_sam(const int32_t* history, int hist_len,
-                           const SuffixAutomaton* sam) const {
+                           const SuffixAutomaton* sam, int min_match) const {
         DraftBatch b;
         if (!history || hist_len <= 0) return b;
         const int max_out = std::clamp(config.sam_first_batch, 1, 8);
         const int qlen = std::min(12, hist_len);
         const int32_t* qtail = history + (hist_len - qlen);
+        const int need = std::max(1, min_match);
         int n = suffix_lookup_avx2(history, hist_len, qtail, qlen, max_out, b.tokens,
-                                   3, 12);
+                                    need, 12);
         if (n <= 0 && sam) {
-            n = sam->propose(qtail, qlen, max_out, b.tokens, 3);
+            n = sam->propose(qtail, qlen, max_out, b.tokens, need);
         }
         if (n > 0) {
             b.count = n;

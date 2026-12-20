@@ -3,6 +3,7 @@
 
 #include "navisalt/gguf_reader.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <omp.h>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -264,6 +266,8 @@ public:
             std::free(bounce_);
             bounce_ = nullptr;
         }
+        for (uint8_t* p : scratch_) std::free(p);
+        scratch_.clear();
         bounce_size_ = 0;
         tensor_file_off_ = 0;
         file_size_ = 0;
@@ -289,37 +293,58 @@ public:
     bool gather_rows_f32(const int32_t* rows, int n_heads, float* out_f32) const {
         if (!is_open() || rows == nullptr || out_f32 == nullptr || n_heads < 0) return false;
         for (int h = 0; h < n_heads; ++h) {
-            const int32_t rid = rows[h];
-            if (rid < 0 || static_cast<uint64_t>(rid) >= n_rows_) return false;
-            const uint64_t byte_off = tensor_file_off_ +
-                                      static_cast<uint64_t>(rid) * static_cast<uint64_t>(row_bytes_);
-            if (byte_off >= file_size_ || row_bytes_ > file_size_ - byte_off) return false;
-            const uint64_t aligned_off = byte_off & ~(static_cast<uint64_t>(kSectorSize) - 1ULL);
-            const size_t delta = static_cast<size_t>(byte_off - aligned_off);
-            const size_t need = delta + row_bytes_;
-            const size_t read_len = ((need + kSectorSize - 1) / kSectorSize) * kSectorSize;
-            if (read_len > bounce_size_) return false;
-
-            size_t got = 0;
-            while (got < need) {
-                const ssize_t r = ::pread(direct_fd_,
-                                          bounce_ + got,
-                                          read_len - got,
-                                          static_cast<off_t>(aligned_off + got));
-                if (r < 0) {
-                    if (errno == EINTR) continue;
-                    return false;
-                }
-                if (r == 0) return false;
-                got += static_cast<size_t>(r);
-                // O_DIRECT requires aligned offset/buffer; a short direct read means EOF.
-                if (direct_io_ && got < need) return false;
-            }
-            if (got < need) return false;
-
-            const uint8_t* src = bounce_ + delta;
             float* dst = out_f32 + static_cast<size_t>(h) * static_cast<size_t>(head_dim_);
-            if (!dequant_row(src, dst)) return false;
+            if (!read_row_f32(rows[h], bounce_, dst)) return false;
+        }
+        return true;
+    }
+
+    // Gathers [n_tokens, n_heads] rows with identical row IDs decoded once and
+    // O_DIRECT preads spread over up to `threads` workers.
+    bool gather_batch_f32(const int32_t* rows, int n_tokens, int n_heads, float* out_f32,
+                          int threads = 1) const {
+        if (!is_open() || rows == nullptr || out_f32 == nullptr || n_tokens < 0 || n_heads < 0)
+            return false;
+        const int total = n_tokens * n_heads;
+        if (total == 0) return true;
+        std::vector<int32_t> job_rid;
+        std::vector<int> job_index(static_cast<size_t>(total));
+        std::vector<int> job_first;
+        job_rid.reserve(static_cast<size_t>(total));
+        job_first.reserve(static_cast<size_t>(total));
+        for (int i = 0; i < total; ++i) {
+            const int32_t rid = rows[i];
+            if (rid < 0 || static_cast<uint64_t>(rid) >= n_rows_) return false;
+            int j = 0;
+            for (; j < static_cast<int>(job_rid.size()); ++j)
+                if (job_rid[static_cast<size_t>(j)] == rid) break;
+            if (j == static_cast<int>(job_rid.size())) {
+                job_rid.push_back(rid);
+                job_first.push_back(i);
+            }
+            job_index[static_cast<size_t>(i)] = j;
+        }
+        const int jobs = static_cast<int>(job_rid.size());
+        const int nt = std::min(std::max(1, threads), jobs);
+        if (!ensure_scratch(nt)) return false;
+        std::vector<unsigned char> err(static_cast<size_t>(jobs), 0);
+#pragma omp parallel for num_threads(nt) schedule(dynamic, 1)
+        for (int j = 0; j < jobs; ++j) {
+            const int tid = omp_get_thread_num();
+            float* dst = out_f32 + static_cast<size_t>(job_first[static_cast<size_t>(j)]) *
+                                       static_cast<size_t>(head_dim_);
+            if (!read_row_f32(job_rid[static_cast<size_t>(j)], scratch_[static_cast<size_t>(tid)], dst))
+                err[static_cast<size_t>(j)] = 1;
+        }
+        for (int j = 0; j < jobs; ++j)
+            if (err[static_cast<size_t>(j)]) return false;
+        for (int i = 0; i < total; ++i) {
+            const int j = job_index[static_cast<size_t>(i)];
+            const int first = job_first[static_cast<size_t>(j)];
+            if (first != i)
+                std::memcpy(out_f32 + static_cast<size_t>(i) * static_cast<size_t>(head_dim_),
+                            out_f32 + static_cast<size_t>(first) * static_cast<size_t>(head_dim_),
+                            static_cast<size_t>(head_dim_) * sizeof(float));
         }
         return true;
     }
@@ -328,6 +353,43 @@ private:
     static bool fail(std::string* err, const std::string& msg) {
         if (err != nullptr) *err = msg;
         return false;
+    }
+
+    bool ensure_scratch(int n) const {
+        while (static_cast<int>(scratch_.size()) < n) {
+            void* buf = nullptr;
+            if (::posix_memalign(&buf, kSectorSize, bounce_size_) != 0 || buf == nullptr) return false;
+            scratch_.push_back(static_cast<uint8_t*>(buf));
+        }
+        return true;
+    }
+
+    bool read_row_f32(int32_t rid, uint8_t* bounce, float* dst) const {
+        if (rid < 0 || static_cast<uint64_t>(rid) >= n_rows_) return false;
+        const uint64_t byte_off = tensor_file_off_ +
+                                  static_cast<uint64_t>(rid) * static_cast<uint64_t>(row_bytes_);
+        if (byte_off >= file_size_ || row_bytes_ > file_size_ - byte_off) return false;
+        const uint64_t aligned_off = byte_off & ~(static_cast<uint64_t>(kSectorSize) - 1ULL);
+        const size_t delta = static_cast<size_t>(byte_off - aligned_off);
+        const size_t need = delta + row_bytes_;
+        const size_t read_len = ((need + kSectorSize - 1) / kSectorSize) * kSectorSize;
+        if (read_len > bounce_size_) return false;
+
+        size_t got = 0;
+        while (got < need) {
+            const ssize_t r = ::pread(direct_fd_, bounce + got, read_len - got,
+                                      static_cast<off_t>(aligned_off + got));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (r == 0) return false;
+            got += static_cast<size_t>(r);
+            // O_DIRECT requires aligned offset/buffer; a short direct read means EOF.
+            if (direct_io_ && got < need) return false;
+        }
+        if (got < need) return false;
+        return dequant_row(bounce + delta, dst);
     }
 
     bool dequant_row(const uint8_t* src, float* dst) const noexcept {
@@ -379,6 +441,7 @@ private:
     int direct_fd_ = -1;
     bool direct_io_ = false;
     uint8_t* bounce_ = nullptr;
+    mutable std::vector<uint8_t*> scratch_;
     size_t bounce_size_ = 0;
     uint64_t tensor_file_off_ = 0;
     uint64_t file_size_ = 0;

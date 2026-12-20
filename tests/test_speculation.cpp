@@ -377,6 +377,9 @@ void test_controller() {
         expect(b.source == DraftBatch::SAM && b.count == 4, "MTP miss falls back to SAM");
         expect(b.tokens[0] == 4 && b.tokens[1] == 5 && b.tokens[2] == 6 && b.tokens[3] == 10,
                "SAM fallback continuation tokens");
+        const DraftBatch strict = ctrl.propose(history, 3, mtp_tokens, confs_miss, 3, &sam, 4);
+        expect(strict.source == DraftBatch::NONE && strict.count == 0,
+               "MTP fallback min_match filters short SAM matches");
     }
 
     // SAM-only mode ignores MTP candidates and uses suffix/SAM proposals.

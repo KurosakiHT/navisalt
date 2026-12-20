@@ -442,9 +442,34 @@ bool test_real_engram(const std::string& path) {
         std::fprintf(stderr, "FAIL: Engram gather produced zero norm\n");
         return false;
     }
+    const auto batch_start = std::chrono::steady_clock::now();
+    std::vector<float> batch_out(static_cast<size_t>(kHeads) * reader.head_dim(), 0.0f);
+    const bool batch_ok = reader.gather_batch_f32(rows, 1, kHeads, batch_out.data(), 4);
+    const auto batch_end = std::chrono::steady_clock::now();
+    const double batch_ms = std::chrono::duration<double, std::milli>(batch_end - batch_start).count();
+    if (!batch_ok) {
+        std::fprintf(stderr, "FAIL: Engram gather_batch_f32 failed\n");
+        return false;
+    }
+    if (std::memcmp(out.data(), batch_out.data(), out.size() * sizeof(float)) != 0) {
+        std::fprintf(stderr, "FAIL: Engram gather_batch_f32 differs from serial gather\n");
+        return false;
+    }
+    std::vector<int32_t> dup_rows(static_cast<size_t>(2 * kHeads));
+    for (int h = 0; h < kHeads; ++h) {
+        dup_rows[static_cast<size_t>(h)] = rows[h];
+        dup_rows[static_cast<size_t>(kHeads + h)] = rows[h];
+    }
+    std::vector<float> dup_out(static_cast<size_t>(2 * kHeads) * reader.head_dim(), 0.0f);
+    if (!reader.gather_batch_f32(dup_rows.data(), 2, kHeads, dup_out.data(), 4) ||
+        std::memcmp(dup_out.data(), dup_out.data() + out.size(),
+                    out.size() * sizeof(float)) != 0) {
+        std::fprintf(stderr, "FAIL: Engram gather_batch_f32 duplicate rows mismatch\n");
+        return false;
+    }
     const auto mem = navisalt::probe_process_mem();
-    std::printf("[engram] gather %d rows: %.3f ms norm=%.6f direct_io=%d VmRSS=%llu kB VmSwap=%llu kB\n",
-                kHeads, ms, norm, reader.direct_io() ? 1 : 0,
+    std::printf("[engram] gather %d rows: %.3f ms (batch %.3f ms) norm=%.6f direct_io=%d VmRSS=%llu kB VmSwap=%llu kB\n",
+                kHeads, ms, batch_ms, norm, reader.direct_io() ? 1 : 0,
                 static_cast<unsigned long long>(mem.vm_rss_kb),
                 static_cast<unsigned long long>(mem.vm_swap_kb));
     if (mem.vm_swap_kb != 0) {

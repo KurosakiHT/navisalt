@@ -600,11 +600,11 @@ struct Qwen4RealRuntime::Impl {
             auto &t = m.layers[i];
             if (t.is_ple) {
                 // Gather while layer zero is in flight.
-                for (int b = 0; b < n; b++) {
-                    int32_t rows[16];
-                    ple_hash_rows(m.ple_config, history, pos + b, rows);
-                    require(m.engram.gather_rows_f32(rows, 16, input + b * D), "Engram gather failed");
-                }
+                std::array<int32_t, B * 16> rows{};
+                for (int b = 0; b < n; b++)
+                    ple_hash_rows(m.ple_config, history, pos + b, rows.data() + b * 16);
+                require(m.engram.gather_batch_f32(rows.data(), n, 16, input, cfg.threads),
+                        "Engram gather failed");
                 check(navisalt_hip_a2_h2d(c, emb, input, n * D * sizeof(float)));
                 check(navisalt_a2_ple(c, ple, emb, residual, m.rms_eps, pos, n));
                 mark();
@@ -853,7 +853,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         spec::DraftBatch draft;
         int limit = std::min(4, count - emitted - 1);
         if (speculative && limit) {
-            controller.config.sam_first_batch = limit;
+            controller.config.sam_first_batch = r.mtp ? std::min(limit, 3) : limit;
             int32_t candidates[3]{};
             float confidence[3]{};
             int k = 0;
@@ -863,7 +863,8 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
                             controller.config);
                 s.mtp_ms += elapsed(begin);
             }
-            draft = controller.propose(tokens.data(), tokens.size(), candidates, confidence, k, &sam);
+            draft = controller.propose(tokens.data(), tokens.size(), candidates, confidence, k, &sam,
+                                       r.mtp ? 4 : 3);
         }
         int n = draft.count + 1;
         tokens.insert(tokens.end(), draft.tokens, draft.tokens + draft.count);

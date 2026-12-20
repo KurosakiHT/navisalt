@@ -175,6 +175,10 @@ __device__ int decode_w_8l(unsigned p, unsigned hi) {
     unsigned codes = 2 * spread(p) + 4 * spread(p >> 4) + 8 * spread(hi);
     return int((codes + 0x79797979u) ^ 0x80808080u);
 }
+__device__ int decode_w_4l(unsigned p) {
+    unsigned codes = 2 * spread(p) + 4 * spread(p >> 4);
+    return int((codes + 0x7d7d7d7du) ^ 0x80808080u);
+}
 template <bool eight> __device__ int dot(unsigned p, unsigned hi, int x, int sum) {
     unsigned codes = 2 * spread(p) + 4 * spread(p >> 4);
     if constexpr (eight)
@@ -379,6 +383,139 @@ __global__ void project_shared_batch(const uint8_t *m, const Group *a, float *y)
             float val = wave_sum(acc[k][j]);
             if (!lane)
                 yk[j] = val;
+        }
+    }
+}
+template <Projection kind, bool eight, int N>
+__global__ void routed_batch(const Group *a, float *y, size_t stride, const int32_t *ids,
+                             int gate_bytes, A2Experts e) {
+    constexpr int ng = kind == Pair ? 8 : 2;
+    constexpr int kTileBytes = eight ? 1568 : 1056;
+    __shared__ __align__(16) uint8_t cold_tile[kTileBytes];
+    const int lane = threadIdx.x % 32, r = threadIdx.x / 32 * 4, rb = blockIdx.x;
+    const int occ = blockIdx.y, t0 = occ / 8;
+    const int id = ids[t0 * 9 + occ % 8];
+    int slots[N];
+    int first = N;
+#pragma unroll
+    for (int k = 0; k < N; k++) {
+        const int32_t *row = ids + k * 9;
+        int found = -1;
+#pragma unroll
+        for (int s = 0; s < 8; s++)
+            if (row[s] == id)
+                found = s;
+        slots[k] = found;
+        if (found >= 0 && first == N)
+            first = k;
+    }
+    // Only the earliest token-slot that selected an expert computes it; the
+    // block reuses each weight tile across all tokens that picked that expert.
+    if (first != t0)
+        return;
+    const bool cold = id >= e.resident;
+    const uint8_t *base = cold ? e.cold + size_t(id - e.resident) * stride : e.hot + size_t(id) * stride;
+    if constexpr (kind == Pair)
+        base += size_t(blockIdx.z) * gate_bytes;
+    else
+        base += 2 * gate_bytes;
+    float acc[N][4] = {};
+    for (int g = 0; g < ng; g++) {
+        const uint8_t *t = base + (size_t(rb) * ng + g) * kTileBytes;
+        if (cold) {
+            constexpr int vectors = kTileBytes / 16;
+            auto dst = reinterpret_cast<uint4 *>(cold_tile);
+            auto src = reinterpret_cast<const uint4 *>(t);
+            for (int i = threadIdx.x; i < vectors; i += blockDim.x)
+                dst[i] = src[i];
+            __syncthreads();
+            t = cold_tile;
+        }
+        const auto p = t + 32 + lane * 32 + r;
+        unsigned lo = *reinterpret_cast<const unsigned *>(p);
+        unsigned mid = *reinterpret_cast<const unsigned *>(p + 16);
+        unsigned hi = eight ? *reinterpret_cast<const unsigned *>(t + 1056 + lane * 16 + r) : 0;
+        float ws[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            ws[j] = __half2float(reinterpret_cast<const __half *>(t)[r + j]);
+        if constexpr (N == 2) {
+            int x[2], z[2];
+            float as[2];
+#pragma unroll
+            for (int k = 0; k < 2; k++) {
+                if (slots[k] >= 0) {
+                    const int slot = k * 9 + slots[k];
+                    const Group &ag = kind == Pair ? a[k * ng + g] : a[slot * ng + g];
+                    x[k] = ag.q[2 * lane];
+                    z[k] = ag.q[2 * lane + 1];
+                    as[k] = ag.scale;
+                } else {
+                    x[k] = 0;
+                    z[k] = 0;
+                    as[k] = 0.f;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int w_lo = eight ? decode_w_8l(lo, hi) : decode_w_4l(lo);
+                int w_mid = eight ? decode_w_8l(mid, hi >> 4) : decode_w_4l(mid);
+#pragma unroll
+                for (int k = 0; k < 2; k++) {
+                    if (slots[k] >= 0) {
+                        int sum = __builtin_amdgcn_sdot4(w_lo, x[k], 0, false);
+                        sum = __builtin_amdgcn_sdot4(w_mid, z[k], sum, false);
+                        acc[k][j] += float(sum) * (ws[j] * as[k]);
+                    }
+                }
+                lo >>= 8;
+                mid >>= 8;
+                hi >>= 8;
+            }
+        } else {
+            const unsigned tile_lo = lo, tile_mid = mid, tile_hi = hi;
+#pragma unroll
+            for (int k = 0; k < N; k++) {
+                if (slots[k] >= 0) {
+                    const int slot = k * 9 + slots[k];
+                    const Group &ag = kind == Pair ? a[k * ng + g] : a[slot * ng + g];
+                    const int x = ag.q[2 * lane], z = ag.q[2 * lane + 1];
+                    const float as = ag.scale;
+                    lo = tile_lo;
+                    mid = tile_mid;
+                    hi = tile_hi;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        int w_lo = eight ? decode_w_8l(lo, hi) : decode_w_4l(lo);
+                        int w_mid = eight ? decode_w_8l(mid, hi >> 4) : decode_w_4l(mid);
+                        int sum = __builtin_amdgcn_sdot4(w_lo, x, 0, false);
+                        sum = __builtin_amdgcn_sdot4(w_mid, z, sum, false);
+                        acc[k][j] += float(sum) * (ws[j] * as);
+                        lo >>= 8;
+                        mid >>= 8;
+                        hi >>= 8;
+                    }
+                }
+            }
+        }
+        if (cold)
+            __syncthreads();
+    }
+#pragma unroll
+    for (int k = 0; k < N; k++) {
+        if (slots[k] >= 0) {
+            const int slot = k * 9 + slots[k];
+            float *yk;
+            if constexpr (kind == Pair)
+                yk = y + size_t(slot) * 1024 + size_t(blockIdx.z) * 512 + rb * 16 + r;
+            else
+                yk = y + size_t(slot) * 2048 + rb * 16 + r;
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float val = wave_sum(acc[k][j]);
+                if (!lane)
+                    yk[j] = val;
+            }
         }
     }
 }
@@ -781,18 +918,47 @@ int navisalt_a2_moe(Ctx *c, A2Experts e, const float *x, float *res, const float
         project<true, Down, true>
             <<<dim3(128, 9), 128, 0, s>>>(e.hot, w->act, w->down(), 2, e.stride, w->ids, bytes, e);
     } else {
-        if (!e.fmt)
-            project<false, Pair, true, true>
-                <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
-        else
-            project<true, Pair, true, true>
-                <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
-        launch_shared_batch<Pair>(s, e.shared, w->act, w->gu + 8 * 1024, n);
-        prepare<Routed>
-            <<<dim3(2, n * 9), 256, 0, s>>>(w->gu, e.expert_dn, w->act, seed + 2, true, 0, e.shared_dn);
-        project<true, Down, true, true>
-            <<<dim3(128, n * 8), 128, 0, s>>>(e.hot, w->act, w->down(), 2, e.stride, w->ids, bytes, e);
-        launch_shared_batch<Down>(s, e.shared, w->act + 8 * 2, w->down() + 8 * 2048, n);
+        if (n <= 4) {
+            auto pair = [&]<int N>() {
+                if (!e.fmt)
+                    routed_batch<Pair, false, N>
+                        <<<dim3(32, N * 8, 2), 128, 0, s>>>(w->act, w->gu, e.stride, w->ids, bytes, e);
+                else
+                    routed_batch<Pair, true, N>
+                        <<<dim3(32, N * 8, 2), 128, 0, s>>>(w->act, w->gu, e.stride, w->ids, bytes, e);
+            };
+            switch (n) {
+                case 2: pair.template operator()<2>(); break;
+                case 3: pair.template operator()<3>(); break;
+                default: pair.template operator()<4>(); break;
+            }
+            launch_shared_batch<Pair>(s, e.shared, w->act, w->gu + 8 * 1024, n);
+            prepare<Routed>
+                <<<dim3(2, n * 9), 256, 0, s>>>(w->gu, e.expert_dn, w->act, seed + 2, true, 0, e.shared_dn);
+            auto down = [&]<int N>() {
+                routed_batch<Down, true, N>
+                    <<<dim3(128, N * 8), 128, 0, s>>>(w->act, w->down(), e.stride, w->ids, bytes, e);
+            };
+            switch (n) {
+                case 2: down.template operator()<2>(); break;
+                case 3: down.template operator()<3>(); break;
+                default: down.template operator()<4>(); break;
+            }
+            launch_shared_batch<Down>(s, e.shared, w->act + 8 * 2, w->down() + 8 * 2048, n);
+        } else {
+            if (!e.fmt)
+                project<false, Pair, true, true>
+                    <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
+            else
+                project<true, Pair, true, true>
+                    <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
+            launch_shared_batch<Pair>(s, e.shared, w->act, w->gu + 8 * 1024, n);
+            prepare<Routed>
+                <<<dim3(2, n * 9), 256, 0, s>>>(w->gu, e.expert_dn, w->act, seed + 2, true, 0, e.shared_dn);
+            project<true, Down, true, true>
+                <<<dim3(128, n * 8), 128, 0, s>>>(e.hot, w->act, w->down(), 2, e.stride, w->ids, bytes, e);
+            launch_shared_batch<Down>(s, e.shared, w->act + 8 * 2, w->down() + 8 * 2048, n);
+        }
     }
     add_output<true><<<dim3(8, n), 256, 0, s>>>(res, w->down(), inj, w->prob);
     return hipGetLastError();

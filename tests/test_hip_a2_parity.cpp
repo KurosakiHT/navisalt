@@ -351,7 +351,7 @@ void cold_moe(Device &d) {
         printf("Trunk MoE n=%d resident=%d %.1f us\n", n, resident, us);
         return us;
     };
-    for (int n : {1, B}) {
+    for (int n : {1, 2, 3, B}) {
         std::vector<float> ref, mixed, all_cold;
         run(8, d_hot, nullptr, n, ref);
         // Cold pool stores only ranks [resident, 256), so skip the hot prefix.
