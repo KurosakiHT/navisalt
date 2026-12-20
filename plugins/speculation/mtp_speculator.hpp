@@ -227,6 +227,89 @@ inline void apply_presence_penalty(float* logits, int logits_count,
     }
 }
 
+struct DryPenaltyEntry {
+    int32_t token = -1;
+    float penalty = 0.0f;
+};
+
+// Collect exponential DRY (Don't Repeat Yourself) penalties for tokens that
+// would extend a verbatim n-gram suffix match of length >= allowed_length in
+// the recent sequence window. Keeps the max penalty per distinct token.
+inline int collect_dry_penalties(const int32_t* tokens, int len,
+                                 DryPenaltyEntry* out, int max_out,
+                                 float multiplier = 0.8f, float base = 1.75f,
+                                 int allowed_length = 4, int range = 4096) noexcept {
+    if (!tokens || !out || max_out <= 0 || len <= allowed_length ||
+        !(multiplier > 0.0f) || !std::isfinite(multiplier) ||
+        !(base >= 1.0f) || !std::isfinite(base) || allowed_length < 2) {
+        return 0;
+    }
+    const int eff_range = std::max(range, allowed_length + 1);
+    const int min_i = std::max(allowed_length - 1, len - eff_range);
+    const int32_t last0 = tokens[len - 1];
+    const int32_t last1 = tokens[len - 2];
+    int count = 0;
+    for (int i = len - 2; i >= min_i; --i) {
+        if (tokens[i] != last0 || tokens[i - 1] != last1) continue;
+        const int max_m = std::min(i + 1, 64);
+        int m = 2;
+        while (m < max_m && tokens[i - m] == tokens[len - 1 - m]) {
+            ++m;
+        }
+        if (m < allowed_length) continue;
+        const int32_t next_tok = tokens[i + 1];
+        if (next_tok < 0) continue;
+        const float pen = std::min(
+            50.0f, multiplier * std::pow(base, static_cast<float>(m - allowed_length + 1)));
+        bool updated = false;
+        for (int k = 0; k < count; ++k) {
+            if (out[k].token == next_tok) {
+                if (pen > out[k].penalty) out[k].penalty = pen;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) {
+            if (count < max_out) {
+                out[count++] = DryPenaltyEntry{next_tok, pen};
+            } else {
+                int min_idx = 0;
+                for (int k = 1; k < count; ++k) {
+                    if (out[k].penalty < out[min_idx].penalty) min_idx = k;
+                }
+                if (pen > out[min_idx].penalty) {
+                    out[min_idx] = DryPenaltyEntry{next_tok, pen};
+                }
+            }
+        }
+    }
+    return count;
+}
+
+inline void apply_dry_penalty(float* logits, int logits_count,
+                              const int32_t* token_ids, const int32_t* tokens, int len,
+                              float multiplier = 0.8f, float base = 1.75f,
+                              int allowed_length = 4, int range = 4096) noexcept {
+    if (!logits || logits_count <= 0) return;
+    DryPenaltyEntry entries[64];
+    const int n = collect_dry_penalties(tokens, len, entries, 64, multiplier, base,
+                                        allowed_length, range);
+    for (int k = 0; k < n; ++k) {
+        const int32_t token = entries[k].token;
+        const float pen = entries[k].penalty;
+        if (!token_ids) {
+            if (token < logits_count) logits[token] -= pen;
+            continue;
+        }
+        for (int j = 0; j < logits_count; ++j) {
+            if (token_ids[j] == token) {
+                logits[j] -= pen;
+                break;
+            }
+        }
+    }
+}
+
 // Normalized target distribution over the kept top-k/top-p support. token_ids maps
 // logits indices to vocabulary ids; null means index == token id.
 struct SamplingDistribution {

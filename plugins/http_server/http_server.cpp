@@ -694,6 +694,54 @@ bool parse_qwen_tool_call(const std::string& inner, ToolCall* out) {
     const std::string s = trim_ws(inner);
     if (s.empty()) return false;
 
+    auto append_param = [](std::string& args_json, bool& first_param, const std::string& key,
+                           std::string val) {
+        if (!val.empty() && val.front() == '\r') val.erase(0, 1);
+        if (!val.empty() && val.front() == '\n') val.erase(0, 1);
+        if (!val.empty() && val.back() == '\n') val.pop_back();
+        if (!val.empty() && val.back() == '\r') val.pop_back();
+        if (key.empty()) return;
+        if (!first_param) args_json += ',';
+        first_param = false;
+        args_json += "\"" + json_escape(key) + "\":";
+        const std::string vt = trim_ws(val);
+        bool emit_raw = false;
+        if (!vt.empty() &&
+            (vt.front() == '{' || vt.front() == '[' || vt == "true" || vt == "false" ||
+             vt == "null")) {
+            JsonValue jv;
+            JsonParser jp(vt);
+            if (jp.parse(jv)) {
+                args_json += json_stringify(jv);
+                emit_raw = true;
+            }
+        }
+        if (!emit_raw) {
+            args_json += "\"" + json_escape(val) + "\"";
+        }
+    };
+
+    auto parse_eq_params = [&](const std::string& body, size_t start_pos, std::string& args_json,
+                               bool& first_param) {
+        size_t pos = start_pos;
+        const std::string param_open = "<parameter=";
+        const std::string param_close = "</parameter>";
+        while (true) {
+            const size_t p_pos = body.find(param_open, pos);
+            if (p_pos == std::string::npos) break;
+            const size_t key_start = p_pos + param_open.size();
+            const size_t key_end = body.find('>', key_start);
+            if (key_end == std::string::npos) break;
+            const std::string key = trim_ws(body.substr(key_start, key_end - key_start));
+            const size_t val_start = key_end + 1;
+            const size_t val_end = body.find(param_close, val_start);
+            if (val_end == std::string::npos) break;
+            append_param(args_json, first_param, key, body.substr(val_start, val_end - val_start));
+            pos = val_end + param_close.size();
+        }
+    };
+
+    // Format A: Qwen XML <function=NAME>...<parameter=KEY>VAL</parameter>...</function>
     const std::string fn_open = "<function=";
     const size_t fn_pos = s.find(fn_open);
     if (fn_pos != std::string::npos) {
@@ -710,51 +758,112 @@ bool parse_qwen_tool_call(const std::string& inner, ToolCall* out) {
 
         std::string args_json = "{";
         bool first_param = true;
-        size_t pos = 0;
-        const std::string param_open = "<parameter=";
-        const std::string param_close = "</parameter>";
-        while (true) {
-            const size_t p_pos = body.find(param_open, pos);
-            if (p_pos == std::string::npos) break;
-            const size_t key_start = p_pos + param_open.size();
-            const size_t key_end = body.find('>', key_start);
-            if (key_end == std::string::npos) break;
-            const std::string key = trim_ws(body.substr(key_start, key_end - key_start));
-            const size_t val_start = key_end + 1;
-            const size_t val_end = body.find(param_close, val_start);
-            if (val_end == std::string::npos) break;
-            std::string val = body.substr(val_start, val_end - val_start);
-            if (!val.empty() && val.front() == '\r') val.erase(0, 1);
-            if (!val.empty() && val.front() == '\n') val.erase(0, 1);
-            if (!val.empty() && val.back() == '\n') val.pop_back();
-            if (!val.empty() && val.back() == '\r') val.pop_back();
-            if (!key.empty()) {
-                if (!first_param) args_json += ',';
-                first_param = false;
-                args_json += "\"" + json_escape(key) + "\":";
-                const std::string vt = trim_ws(val);
-                bool emit_raw = false;
-                if (!vt.empty() &&
-                    (vt.front() == '{' || vt.front() == '[' || vt == "true" || vt == "false" ||
-                     vt == "null")) {
-                    JsonValue jv;
-                    JsonParser jp(vt);
-                    if (jp.parse(jv)) {
-                        args_json += json_stringify(jv);
-                        emit_raw = true;
-                    }
-                }
-                if (!emit_raw) {
-                    args_json += "\"" + json_escape(val) + "\"";
-                }
-            }
-            pos = val_end + param_close.size();
-        }
+        parse_eq_params(body, 0, args_json, first_param);
         args_json += '}';
         out->arguments = std::move(args_json);
         return true;
     }
 
+    // Format A2: Missing <function= typo recovery: <parameter=TOOL>\nKEY>\nVAL</parameter>...
+    const std::string param_open = "<parameter=";
+    const std::string param_close = "</parameter>";
+    const size_t first_p = s.find(param_open);
+    if (first_p != std::string::npos) {
+        const size_t name_start = first_p + param_open.size();
+        const size_t name_end = s.find('>', name_start);
+        if (name_end != std::string::npos) {
+            const size_t val_start = name_end + 1;
+            const size_t val_end = s.find(param_close, val_start);
+            if (val_end != std::string::npos) {
+                const std::string tool_name = trim_ws(s.substr(name_start, name_end - name_start));
+                const std::string first_body = s.substr(val_start, val_end - val_start);
+                size_t line_start = 0;
+                while (line_start < first_body.size() &&
+                       (first_body[line_start] == '\r' || first_body[line_start] == '\n' ||
+                        first_body[line_start] == ' ' || first_body[line_start] == '\t')) {
+                    ++line_start;
+                }
+                const size_t nl = first_body.find('\n', line_start);
+                std::string first_line =
+                    trim_ws(first_body.substr(line_start, nl == std::string::npos
+                                                              ? std::string::npos
+                                                              : (nl - line_start)));
+                if (!tool_name.empty() && first_line.size() >= 2 && first_line.back() == '>') {
+                    const std::string key = first_line.substr(0, first_line.size() - 1);
+                    bool valid_key = true;
+                    for (char ch : key) {
+                        const unsigned char c = static_cast<unsigned char>(ch);
+                        if (!std::isalnum(c) && ch != '_') {
+                            valid_key = false;
+                            break;
+                        }
+                    }
+                    if (valid_key) {
+                        out->name = tool_name;
+                        const std::string first_val =
+                            (nl == std::string::npos) ? "" : first_body.substr(nl + 1);
+                        std::string args_json = "{";
+                        bool first_param = true;
+                        append_param(args_json, first_param, key, first_val);
+                        parse_eq_params(s, val_end + param_close.size(), args_json, first_param);
+                        args_json += '}';
+                        out->arguments = std::move(args_json);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Format B: Anthropic-style <invoke name="TOOL"><parameter name="KEY">VAL</parameter></invoke>
+    const size_t inv_pos = s.find("<invoke");
+    if (inv_pos != std::string::npos) {
+        const size_t inv_end = s.find('>', inv_pos);
+        if (inv_end != std::string::npos) {
+            const std::string hdr = s.substr(inv_pos, inv_end - inv_pos);
+            const size_t name_attr = hdr.find("name=\"");
+            if (name_attr != std::string::npos) {
+                const size_t ns = name_attr + 6;
+                const size_t ne = hdr.find('"', ns);
+                if (ne != std::string::npos) {
+                    out->name = trim_ws(hdr.substr(ns, ne - ns));
+                    if (!out->name.empty()) {
+                        const size_t inv_close = s.find("</invoke>", inv_end + 1);
+                        const std::string body =
+                            s.substr(inv_end + 1, inv_close == std::string::npos
+                                                      ? std::string::npos
+                                                      : (inv_close - inv_end - 1));
+                        std::string args_json = "{";
+                        bool first_param = true;
+                        size_t pos = 0;
+                        while (true) {
+                            const size_t p_pos = body.find("<parameter", pos);
+                            if (p_pos == std::string::npos) break;
+                            const size_t p_end = body.find('>', p_pos);
+                            if (p_end == std::string::npos) break;
+                            const std::string phdr = body.substr(p_pos, p_end - p_pos);
+                            const size_t kn = phdr.find("name=\"");
+                            if (kn == std::string::npos) break;
+                            const size_t ks = kn + 6;
+                            const size_t ke = phdr.find('"', ks);
+                            if (ke == std::string::npos) break;
+                            const std::string key = trim_ws(phdr.substr(ks, ke - ks));
+                            const size_t val_end = body.find(param_close, p_end + 1);
+                            if (val_end == std::string::npos) break;
+                            append_param(args_json, first_param, key,
+                                         body.substr(p_end + 1, val_end - (p_end + 1)));
+                            pos = val_end + param_close.size();
+                        }
+                        args_json += '}';
+                        out->arguments = std::move(args_json);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Format C: JSON fallback {"name":"...","arguments":{...}}
     if (s.front() == '{') {
         JsonValue root;
         JsonParser parser(s);

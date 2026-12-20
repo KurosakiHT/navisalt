@@ -532,7 +532,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                             tool_stop = true;
                             return false;
                         }
-                        if (!emit_split("", std::string(kToolOpen) + inner + kToolClose)) {
+                        if (!emit_split(std::string(kToolOpen) + inner + kToolClose, "")) {
                             return false;
                         }
                         continue;
@@ -573,8 +573,22 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                             if (in_think) {
                                 static constexpr char kCloseTag[] = "</think>";
                                 static constexpr size_t kCloseLen = 8;
+                                static constexpr char kToolOpen[] = "<tool_call>";
+                                static constexpr size_t kToolOpenLen = 11;
                                 think_buf += piece;
                                 const size_t pos = think_buf.find(kCloseTag);
+                                const size_t tool_pos =
+                                    req.has_tools ? think_buf.find(kToolOpen) : std::string::npos;
+                                if (tool_pos != std::string::npos &&
+                                    (pos == std::string::npos || tool_pos < pos)) {
+                                    const std::string rpart = think_buf.substr(0, tool_pos);
+                                    const std::string tpart = think_buf.substr(tool_pos);
+                                    think_buf.clear();
+                                    in_think = false;
+                                    trim_post_think = false;
+                                    if (!rpart.empty() && !emit_split(rpart, "")) return false;
+                                    return handle_content_piece(tpart);
+                                }
                                 if (pos != std::string::npos) {
                                     const std::string rpart = think_buf.substr(0, pos);
                                     std::string apart = think_buf.substr(pos + kCloseLen);
@@ -593,13 +607,24 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                                     return true;
                                 }
                                 size_t hold = 0;
-                                const size_t max_hold =
+                                const size_t max_close_hold =
                                     std::min(think_buf.size(), kCloseLen - 1);
-                                for (size_t len = max_hold; len > 0; --len) {
+                                for (size_t len = max_close_hold; len > 0; --len) {
                                     if (think_buf.compare(think_buf.size() - len, len, kCloseTag,
                                                           len) == 0) {
                                         hold = len;
                                         break;
+                                    }
+                                }
+                                if (req.has_tools) {
+                                    const size_t max_tool_hold =
+                                        std::min(think_buf.size(), kToolOpenLen - 1);
+                                    for (size_t len = max_tool_hold; len > hold; --len) {
+                                        if (think_buf.compare(think_buf.size() - len, len,
+                                                              kToolOpen, len) == 0) {
+                                            hold = len;
+                                            break;
+                                        }
                                     }
                                 }
                                 if (think_buf.size() > hold) {
@@ -633,7 +658,11 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                     emit_split(think_buf, "");
                     think_buf.clear();
                 } else if (!tool_buf.empty()) {
-                    emit_split("", (in_tool_call ? "<tool_call>" : "") + tool_buf);
+                    if (in_tool_call) {
+                        emit_split("<tool_call>" + tool_buf, "");
+                    } else {
+                        emit_split("", tool_buf);
+                    }
                     tool_buf.clear();
                 }
             }

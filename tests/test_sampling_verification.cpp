@@ -10,7 +10,10 @@
 
 namespace {
 
+using navisalt::spec::apply_dry_penalty;
 using navisalt::spec::apply_presence_penalty;
+using navisalt::spec::collect_dry_penalties;
+using navisalt::spec::DryPenaltyEntry;
 using navisalt::spec::SamplingDistribution;
 using navisalt::spec::build_sampling_distribution;
 using navisalt::spec::sample_distribution;
@@ -497,12 +500,46 @@ void test_presence_penalty() {
            "presence penalty is a no-op for zero penalty or empty history");
 }
 
+void test_dry_penalty() {
+    // Repeat shorter than allowed_length (3 < 4) must receive zero penalty.
+    {
+        const int32_t seq[] = {1, 2, 3, 9, 1, 2, 3};
+        DryPenaltyEntry entries[8];
+        const int n = collect_dry_penalties(seq, 7, entries, 8);
+        expect(n == 0, "DRY ignores matches shorter than allowed_length=4");
+    }
+    // 9-token verbatim repeat breaks a +15 logit loop.
+    {
+        const int32_t seq[] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 99,
+                               10, 11, 12, 13, 14, 15, 16, 17, 18};
+        float logits[128]{};
+        logits[99] = 15.0f;
+        logits[42] = 0.0f;
+        apply_dry_penalty(logits, 128, nullptr, seq, 19);
+        expect(logits[99] < logits[42],
+               "DRY exponential penalty breaks +15 logit loop at match length 9");
+        expect(logits[42] == 0.0f, "DRY leaves non-repeating token untouched");
+    }
+    // Dedup keeps the maximum penalty when the same next token appears at multiple match lengths.
+    {
+        const int32_t seq[] = {1, 2, 3, 4, 5, 6, 77,
+                               99, 3, 4, 5, 6, 77,
+                               88, 1, 2, 3, 4, 5, 6};
+        DryPenaltyEntry entries[8];
+        const int n = collect_dry_penalties(seq, 20, entries, 8);
+        const float expected = 0.8f * std::pow(1.75f, static_cast<float>(6 - 4 + 1));
+        expect(n == 1 && entries[0].token == 77 && std::abs(entries[0].penalty - expected) < 1e-4f,
+               "DRY deduplicates by token keeping max penalty");
+    }
+}
+
 } // namespace
 
 int main() {
     test_distribution_builder();
     test_heap_topk_parity();
     test_presence_penalty();
+    test_dry_penalty();
     test_rejection_distribution();
     test_batch_verification();
     test_batch_stochastic_frequencies();

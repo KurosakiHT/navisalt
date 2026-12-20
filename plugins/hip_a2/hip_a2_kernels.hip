@@ -1497,6 +1497,15 @@ __global__ void penalty_apply(float *logits, int vocab, const int32_t *ids, int 
     if (id >= 0 && id < vocab)
         logits[id] -= penalty;
 }
+__global__ void penalty_apply_vec(float *logits, int vocab, const int32_t *ids,
+                                  const float *penalties, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+    const int32_t id = ids[i];
+    if (id >= 0 && id < vocab)
+        logits[id] -= penalties[i];
+}
 __global__ void topk_stage1(const float *logits, int vocab, int k, TopKWorkspace *ws) {
     __shared__ float sval[kTopkThreads];
     __shared__ int sid[kTopkThreads];
@@ -1657,6 +1666,16 @@ int navisalt_a2_argmax(Ctx *c, const float *scores, int *token) {
         return hipErrorInvalidValue;
     best_token<false><<<256, 256, 0, c->stream>>>(scores, c->w->ids, token);
     best_token<true><<<1, 256, 0, c->stream>>>(scores, c->w->ids, token);
+    return hipGetLastError();
+}
+int navisalt_a2_apply_penalties_async(Ctx *c, float *logits, int vocab, const int32_t *d_ids,
+                                      const float *d_penalties, int n) {
+    if (!c || !logits || vocab <= 0 || n < 0 || (n > 0 && (!d_ids || !d_penalties)))
+        return hipErrorInvalidValue;
+    if (n == 0)
+        return hipSuccess;
+    const int blocks = (n + kTopkThreads - 1) / kTopkThreads;
+    penalty_apply_vec<<<blocks, kTopkThreads, 0, c->stream>>>(logits, vocab, d_ids, d_penalties, n);
     return hipGetLastError();
 }
 int navisalt_a2_penalty_topk_async(Ctx *c, float *logits, int vocab, const int32_t *d_penalty_ids,

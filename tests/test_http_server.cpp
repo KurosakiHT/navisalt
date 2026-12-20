@@ -682,6 +682,22 @@ int main() {
             json_tc.arguments != R"({"path":"specs.md"})") {
             return fail("parse_qwen_tool_call JSON failed");
         }
+        navisalt::ToolCall typo_tc;
+        if (!navisalt::parse_qwen_tool_call(
+                "<parameter=shell>\ncommand>\nls -la\n</parameter>\n<parameter=timeout>\n60000\n</parameter>\n</function>",
+                &typo_tc) ||
+            typo_tc.name != "shell" ||
+            typo_tc.arguments != R"({"command":"ls -la","timeout":"60000"})") {
+            return fail(("parse_qwen_tool_call typo recovery failed: " + typo_tc.arguments).c_str());
+        }
+        navisalt::ToolCall invoke_tc;
+        if (!navisalt::parse_qwen_tool_call(
+                R"(<invoke name="shell"><parameter name="command">ls -la</parameter></invoke>)",
+                &invoke_tc) ||
+            invoke_tc.name != "shell" ||
+            invoke_tc.arguments != R"({"command":"ls -la"})") {
+            return fail(("parse_qwen_tool_call invoke fallback failed: " + invoke_tc.arguments).c_str());
+        }
 
         bool saw_tools = false;
         auto tgen = [&](const navisalt::ChatRequest& r,

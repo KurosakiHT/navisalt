@@ -388,6 +388,8 @@ struct Qwen4RealRuntime::Impl {
     int32_t *topk_ids = nullptr;
     float *topk_vals = nullptr;
     int32_t *penalty_ids = nullptr;
+    int32_t *dry_ids = nullptr;
+    float *dry_vals = nullptr;
     static constexpr int B = NAVISALT_A2_BATCH;
     float *residual, *inj, *projections, *context, *emb;
     std::unique_ptr<Mtp> mtp;
@@ -599,6 +601,8 @@ struct Qwen4RealRuntime::Impl {
         topk_ids = gpu.alloc<int32_t>(B * 64);
         topk_vals = gpu.alloc<float>(B * 64);
         penalty_ids = gpu.alloc<int32_t>(2048);
+        dry_ids = gpu.alloc<int32_t>(64);
+        dry_vals = gpu.alloc<float>(64);
         lm = gpu.q8(m.output, V, D);
         head = {gpu.upload(m.output_hc_norm, H), gpu.q8(m.output_hc_down, 256, H),
                 gpu.q8(m.output_hc_up, H, 256)};
@@ -958,7 +962,9 @@ struct Qwen4RealRuntime::Impl {
     }
     std::vector<spec::SamplingDistribution> predict_distributions(int n, float temp, bool profile,
                                                                   const int32_t *history = nullptr,
-                                                                  int history_len = 0) {
+                                                                  int history_len = 0,
+                                                                  const int32_t *seq = nullptr,
+                                                                  int seq_len = 0) {
         std::vector<spec::SamplingDistribution> result;
         result.reserve(static_cast<std::size_t>(n));
         const bool fast_topk = !sign && temp > 0 && cfg.top_k > 0 && cfg.top_k <= 64 && n <= B;
@@ -989,8 +995,28 @@ struct Qwen4RealRuntime::Impl {
                                           static_cast<std::size_t>(count) * sizeof(int32_t)));
             return count;
         };
+        auto upload_and_apply_dry = [&](float *d_logits, const int32_t *cur_seq, int cur_len) {
+            if (!cur_seq || cur_len <= 4)
+                return;
+            spec::DryPenaltyEntry entries[64];
+            const int n_dry = spec::collect_dry_penalties(cur_seq, cur_len, entries, 64);
+            if (n_dry <= 0)
+                return;
+            std::array<int32_t, 64> ids_host{};
+            std::array<float, 64> vals_host{};
+            for (int j = 0; j < n_dry; ++j) {
+                ids_host[static_cast<std::size_t>(j)] = entries[j].token;
+                vals_host[static_cast<std::size_t>(j)] = entries[j].penalty;
+            }
+            check(navisalt_hip_a2_h2d(gpu.ctx, dry_ids, ids_host.data(),
+                                      static_cast<std::size_t>(n_dry) * sizeof(int32_t)));
+            check(navisalt_hip_a2_h2d(gpu.ctx, dry_vals, vals_host.data(),
+                                      static_cast<std::size_t>(n_dry) * sizeof(float)));
+            check(navisalt_a2_apply_penalties_async(gpu.ctx, d_logits, V, dry_ids, dry_vals, n_dry));
+        };
         auto topk_distribution = [&](float *d_logits, std::size_t slot, const int32_t *hist,
-                                     int hist_len) {
+                                     int hist_len, const int32_t *cur_seq, int cur_len) {
+            upload_and_apply_dry(d_logits, cur_seq, cur_len);
             const int n_penalty = upload_penalty_ids(hist, hist_len);
             check(navisalt_a2_penalty_topk_async(gpu.ctx, d_logits, V, penalty_ids, n_penalty,
                                                  cfg.presence_penalty, cfg.top_k,
@@ -1023,6 +1049,8 @@ struct Qwen4RealRuntime::Impl {
                 if (history)
                     spec::apply_presence_penalty(scores.data(), 1024, token_ids.data(), history,
                                                  history_len + i, cfg.presence_penalty);
+                if (seq && seq_len + i > 4)
+                    spec::apply_dry_penalty(scores.data(), 1024, token_ids.data(), seq, seq_len + i);
                 auto dist = spec::build_sampling_distribution(scores.data(), 1024, token_ids.data(),
                                                               temp, cfg.top_k, cfg.top_p);
                 require(!dist.empty(), "Empty sampling distribution");
@@ -1036,7 +1064,8 @@ struct Qwen4RealRuntime::Impl {
             if (fast_topk) {
                 for (int i = 0; i < n; i++) {
                     auto dist = topk_distribution(batch_logits + size_t(i) * V, static_cast<std::size_t>(i),
-                                                  history, history ? history_len + i : 0);
+                                                  history, history ? history_len + i : 0,
+                                                  seq, seq ? seq_len + i : 0);
                     require(!dist.empty(), "Empty sampling distribution");
                     result.push_back(std::move(dist));
                 }
@@ -1047,6 +1076,8 @@ struct Qwen4RealRuntime::Impl {
                     if (history)
                         spec::apply_presence_penalty(scores.data(), V, nullptr, history,
                                                      history_len + i, cfg.presence_penalty);
+                    if (seq && seq_len + i > 4)
+                        spec::apply_dry_penalty(scores.data(), V, nullptr, seq, seq_len + i);
                     auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
                                                                   cfg.top_k, cfg.top_p);
                     require(!dist.empty(), "Empty sampling distribution");
@@ -1061,7 +1092,8 @@ struct Qwen4RealRuntime::Impl {
                     check(hipEventRecord(gpu.events.back(), gpu.stream));
                 if (fast_topk) {
                     auto dist = topk_distribution(gpu.y, 0, history,
-                                                  history ? history_len + i : 0);
+                                                  history ? history_len + i : 0,
+                                                  seq, seq ? seq_len + i : 0);
                     require(!dist.empty(), "Empty sampling distribution");
                     result.push_back(std::move(dist));
                 } else {
@@ -1069,6 +1101,8 @@ struct Qwen4RealRuntime::Impl {
                     if (history)
                         spec::apply_presence_penalty(scores.data(), V, nullptr, history,
                                                      history_len + i, cfg.presence_penalty);
+                    if (seq && seq_len + i > 4)
+                        spec::apply_dry_penalty(scores.data(), V, nullptr, seq, seq_len + i);
                     auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
                                                                   cfg.top_k, cfg.top_p);
                     require(!dist.empty(), "Empty sampling distribution");
@@ -1081,7 +1115,7 @@ struct Qwen4RealRuntime::Impl {
     std::vector<float> scores;
     std::mt19937_64 rng{std::random_device{}()};
     int predict(float temp, int last, bool profile, const int32_t *history = nullptr,
-                int history_len = 0) {
+                int history_len = 0, const int32_t *seq = nullptr, int seq_len = 0) {
         // output_hc_norm is part of the final mixer, not a second output RMSNorm.
         check(navisalt_a2_mix(gpu.ctx, head, residual + last * H, gpu.x, nullptr, m.rms_eps, 1));
         uint32_t selected[1024];
@@ -1114,6 +1148,24 @@ struct Qwen4RealRuntime::Impl {
             return count;
         };
         auto topk_distribution = [&](float *d_logits) {
+            if (seq && seq_len > 4) {
+                spec::DryPenaltyEntry entries[64];
+                const int n_dry = spec::collect_dry_penalties(seq, seq_len, entries, 64);
+                if (n_dry > 0) {
+                    std::array<int32_t, 64> ids_host{};
+                    std::array<float, 64> vals_host{};
+                    for (int j = 0; j < n_dry; ++j) {
+                        ids_host[static_cast<std::size_t>(j)] = entries[j].token;
+                        vals_host[static_cast<std::size_t>(j)] = entries[j].penalty;
+                    }
+                    check(navisalt_hip_a2_h2d(gpu.ctx, dry_ids, ids_host.data(),
+                                              static_cast<std::size_t>(n_dry) * sizeof(int32_t)));
+                    check(navisalt_hip_a2_h2d(gpu.ctx, dry_vals, vals_host.data(),
+                                              static_cast<std::size_t>(n_dry) * sizeof(float)));
+                    check(navisalt_a2_apply_penalties_async(gpu.ctx, d_logits, V, dry_ids, dry_vals,
+                                                            n_dry));
+                }
+            }
             const int n_penalty = upload_penalty_ids(history, history_len);
             check(navisalt_a2_penalty_topk_async(gpu.ctx, d_logits, V, penalty_ids, n_penalty,
                                                  cfg.presence_penalty, cfg.top_k, topk_ids, topk_vals));
@@ -1158,6 +1210,8 @@ struct Qwen4RealRuntime::Impl {
                 if (history)
                     spec::apply_presence_penalty(scores.data(), 1024, token_ids.data(), history,
                                                  history_len, cfg.presence_penalty);
+                if (seq && seq_len > 4)
+                    spec::apply_dry_penalty(scores.data(), 1024, token_ids.data(), seq, seq_len);
                 auto dist = spec::build_sampling_distribution(scores.data(), 1024, token_ids.data(),
                                                               temp, cfg.top_k, cfg.top_p);
                 require(!dist.empty(), "Empty sampling distribution");
@@ -1171,6 +1225,8 @@ struct Qwen4RealRuntime::Impl {
             if (history)
                 spec::apply_presence_penalty(scores.data(), V, nullptr, history, history_len,
                                              cfg.presence_penalty);
+            if (seq && seq_len > 4)
+                spec::apply_dry_penalty(scores.data(), V, nullptr, seq, seq_len);
             auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
                                                           cfg.top_k, cfg.top_p);
             require(!dist.empty(), "Empty sampling distribution");
@@ -1254,7 +1310,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         if (i == save_at)
             r.save_prefix(tokens, i);
     }
-    int next = r.predict(temp, last, false);
+    int next = r.predict(temp, last, false, nullptr, 0, tokens.data(), s.prefill_tokens);
     s.prefill_ms = elapsed(start);
     s.prefill_tok_s = 1000 * s.prefill_tokens / s.prefill_ms;
     if (stats) {
@@ -1316,7 +1372,8 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         const int32_t *history = tokens.data() + prompt_len;
         const int history_len = pos - prompt_len + 1;
         if (temp > 0)
-            target_dist = r.predict_distributions(n, temp, r.cfg.profile, history, history_len);
+            target_dist = r.predict_distributions(n, temp, r.cfg.profile, history, history_len,
+                                                  tokens.data(), pos + 1);
         else
             target = r.predict_batch(n, temp, r.cfg.profile, history, history_len);
         if (r.cfg.profile)

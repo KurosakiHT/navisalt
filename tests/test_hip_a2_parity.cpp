@@ -56,6 +56,10 @@ struct Device {
     using PenaltyTopKFn = int (*)(NavisaltHipA2Ctx *, float *, int, const int32_t *, int, float, int,
                                   int32_t *, float *);
     PenaltyTopKFn fn_penalty_topk = load<PenaltyTopKFn>("navisalt_a2_penalty_topk_async");
+    using ApplyPenaltiesFn = int (*)(NavisaltHipA2Ctx *, float *, int, const int32_t *, const float *,
+                                     int);
+    ApplyPenaltiesFn fn_apply_penalties =
+        load<ApplyPenaltiesFn>("navisalt_a2_apply_penalties_async");
     NavisaltHipA2Ctx *c{};
     std::vector<void *> buffers;
     Device() { check(fn_create(&c)); }
@@ -429,6 +433,27 @@ void penalty_topk(Device &d) {
     }
     printf("penalty top-k parity V=%d K=%d\n", V, K);
 }
+void apply_penalties_vec(Device &d) {
+    constexpr int V = 4096;
+    Vec logits(V, 1.0f);
+    const std::vector<int32_t> ids = {3, 127, 2048, 4095, -1, 5000};
+    const std::vector<float> pens = {0.5f, 2.25f, 10.0f, 3.75f, 99.0f, 99.0f};
+    Vec ref = logits;
+    for (size_t i = 0; i < ids.size(); ++i)
+        if (ids[i] >= 0 && ids[i] < V)
+            ref[static_cast<size_t>(ids[i])] -= pens[i];
+    auto d_logits = d.upload(logits.data(), logits.size());
+    auto d_ids = d.upload(ids.data(), ids.size());
+    auto d_pens = d.upload(pens.data(), pens.size());
+    check(d.fn_apply_penalties(d.c, d_logits, V, d_ids, d_pens, 0));
+    check(d.fn_apply_penalties(d.c, d_logits, V, d_ids, d_pens, static_cast<int>(ids.size())));
+    Vec got(V);
+    check(d.fn_d2h(d.c, got.data(), d_logits, got.size() * sizeof(float)));
+    for (int i = 0; i < V; ++i)
+        require(std::abs(got[static_cast<size_t>(i)] - ref[static_cast<size_t>(i)]) < 1e-6f,
+                "apply_penalties_vec mismatch at " + std::to_string(i));
+    printf("apply_penalties_vec parity V=%d n=%zu\n", V, ids.size());
+}
 void memory() {
     long rss = -1, swap = -1, evicted = -1;
     std::string line;
@@ -471,6 +496,7 @@ int main() try {
     std::ifstream file(path, std::ios::binary);
     Device d;
     penalty_topk(d);
+    apply_penalties_vec(d);
     q8_batch(d);
     cold_moe(d);
     Vec x(8192);

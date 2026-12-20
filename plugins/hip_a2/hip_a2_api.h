@@ -108,6 +108,8 @@ int navisalt_a2_indexed_attention(NavisaltHipA2Ctx *, A2Index, const float *mixe
                                   int n);
 int navisalt_a2_ple(NavisaltHipA2Ctx *, A2Ple, const float *emb, float *res, float eps, int pos, int n);
 int navisalt_a2_argmax(NavisaltHipA2Ctx *, const float *scores, int *token);
+int navisalt_a2_apply_penalties_async(NavisaltHipA2Ctx *ctx, float *logits, int vocab,
+                                      const int32_t *d_ids, const float *d_penalties, int n);
 #ifdef __cplusplus
 }
 #endif
