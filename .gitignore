@@ -6,3 +6,5 @@ build/
 *.gguf
 *.gguf_file
 *.prof.json
+AGENTS.md
+specs.md
