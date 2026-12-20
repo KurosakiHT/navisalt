@@ -6,6 +6,8 @@
 #include "navisalt/gguf_reader.hpp"
 #include "navisalt/hardware_probe.hpp"
 #include "navisalt/plugin_registry.hpp"
+#include "navisalt/preset_config.hpp"
+#include "navisalt_tui.hpp"
 
 #ifdef NAVISALT_HAS_QWEN4_REAL
 #include "qwen4_real_runtime.hpp"
@@ -14,6 +16,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -28,6 +31,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -74,6 +78,18 @@ bool parse_u64(const std::string& text, uint64_t max, uint64_t& out) {
     return true;
 }
 
+bool parse_float_arg(const std::string& text, float lo, bool lo_inclusive, float hi, float& out) {
+    if (text.empty()) return false;
+    float value = 0.0f;
+    const char* end = text.data() + text.size();
+    const auto res = std::from_chars(text.data(), end, value);
+    if (res.ec != std::errc{} || res.ptr != end || !std::isfinite(value)) return false;
+    const bool lo_ok = lo_inclusive ? (value >= lo) : (value > lo);
+    if (!lo_ok || value > hi) return false;
+    out = value;
+    return true;
+}
+
 int invalid_arg(const std::string& flag, const std::string& value, const char* expected) {
     std::cerr << "error: invalid value for " << flag << ": '" << value << "' (expected " << expected
               << ")\n";
@@ -104,12 +120,16 @@ std::string fmt_mib(uint64_t bytes) {
 
 void print_usage() {
     std::cout << "Usage:\n"
+              << "  navisalt                                    (opens TUI when run in a terminal)\n"
+              << "  navisalt tui [--preset <name|file>]         (alias: interface)\n"
               << "  navisalt info [--plugin-dir <dir>]\n"
               << "  navisalt calibrate [--plugin-dir <dir>] [--model <dir>] [--reserve-mib <N>] [--out <file>]\n"
               << "  navisalt inspect-model <path-to-gguf-or-dir>\n"
-              << "  navisalt serve [--host <ip>] [--port <N>] [--model <dir>] [--max-slots <N>] [--max-queue <N>] [--kv-blocks <N>]\n"
-              << "                 [--max-seq <N>] [--reserve-mib <N>] [--threads <N>] [--no-think] [--sieve]\n"
-              << "                 [--api-key <key>]   (or NAVISALT_API_KEY; required for non-loopback binds)\n";
+              << "  navisalt serve [--preset <name|file>] [--host <ip>] [--port <N>] [--model <dir>] [--max-slots <N>] [--max-queue <N>]\n"
+              << "                 [--kv-blocks <N>] [--max-seq <N>] [--reserve-mib <N>] [--threads <N>]\n"
+              << "                 [--temp <T>] [--top-p <P>] [--top-k <K>]\n"
+              << "                 [--mtp | --sam-only | --no-spec] [--no-think] [--sieve]\n"
+              << "                 [--api-key <key>]   (or NAVISALT_API_KEY; auto-generated for non-loopback binds)\n";
 }
 
 int cmd_info(const std::string& plugin_dir) {
@@ -279,11 +299,13 @@ int count_tokens(const std::string& text) {
 int cmd_serve(const std::string& host, int port, const std::string& model_dir,
               int max_slots, size_t max_queue, const navisalt::serving::KvPoolConfig& kv_cfg,
               int max_seq, int reserve_mib, int threads, bool no_think, bool use_sieve,
-              const std::string& api_key) {
-    const bool loopback_host = host == "localhost" || host.rfind("127.", 0) == 0;
-    if (!loopback_host && api_key.empty()) {
-        std::cerr << "error: non-loopback --host requires --api-key or NAVISALT_API_KEY\n";
-        return 1;
+              const std::string& api_key, const std::string& spec_mode = "none",
+              float default_temp = 0.0f, float top_p = 0.95f, int top_k = 20) {
+    std::string effective_key = api_key;
+    if (!navisalt::is_loopback_host(host) && effective_key.empty()) {
+        effective_key = navisalt::generate_api_key();
+        std::cerr << "[navisalt] non-loopback bind (" << host
+                  << ") — auto-generated API key: " << effective_key << std::endl;
     }
     const std::string model_id = model_id_from_dir(model_dir);
     navisalt::serving::Int8KvPool kv_pool(kv_cfg);
@@ -305,12 +327,34 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             cfg.threads = threads;
             cfg.use_sieve_lm_head = use_sieve;
             cfg.no_think = no_think;
+            cfg.top_p = top_p;
+            cfg.top_k = top_k;
+            if (spec_mode == "mtp") cfg.spec_mode = navisalt::qwen4::SpecMode::MTP;
+            else if (spec_mode == "sam-only") cfg.spec_mode = navisalt::qwen4::SpecMode::SAM_ONLY;
+            else cfg.spec_mode = navisalt::qwen4::SpecMode::NONE;
+            std::cerr << std::fixed << std::setprecision(2)
+                      << "[navisalt] loading model: " << cfg.model_dir
+                      << " (spec=" << spec_mode
+                      << ", temp=" << default_temp
+                      << ", top_p=" << top_p
+                      << ", top_k=" << top_k
+                      << ", max_seq=" << max_seq
+                      << ", reserve=" << reserve_mib << " MiB"
+                      << ", threads=" << threads << ")..."
+                      << std::defaultfloat << std::endl;
+            const auto load_t0 = std::chrono::steady_clock::now();
             real_runtime = std::make_unique<navisalt::qwen4::Qwen4RealRuntime>(cfg);
             navisalt::qwen4::RealRunStats warmup;
             real_runtime->generate("hello", 1, 0.0f, false, nullptr, &warmup, false);
-            std::cout << "navisalt real runtime ready: model_dir=" << cfg.model_dir
-                      << " vram_experts_per_layer=" << warmup.vram_experts_per_layer
-                      << " vm_swap_kb=" << warmup.vm_swap_kb << std::endl;
+            const double load_s =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
+            std::cerr << std::fixed << std::setprecision(2)
+                      << "[navisalt] model ready in " << load_s << "s"
+                      << " (spec=" << spec_mode
+                      << ", VRAM experts=" << warmup.vram_experts_per_layer << "/256"
+                      << ", VmRSS=" << (warmup.vm_rss_kb / 1024ull) << " MiB"
+                      << ", VmSwap=" << warmup.vm_swap_kb << " kB)"
+                      << std::defaultfloat << std::endl;
         } catch (const std::exception& e) {
             std::cerr << "error: failed to load real model runtime: " << e.what() << "\n";
             return 1;
@@ -322,6 +366,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
     (void)threads;
     (void)no_think;
     (void)use_sieve;
+    (void)spec_mode;
 #endif
 
     navisalt::GenerateFn gen_fn =
@@ -374,6 +419,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
         } slot_finish{complete_slot};
 
         bool ok = true;
+        const auto req_t0 = std::chrono::steady_clock::now();
 #ifdef NAVISALT_HAS_QWEN4_REAL
         if (real_runtime) {
             std::string generated;
@@ -417,6 +463,18 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                 last.stop_reason = "stop";
                 ok = !emit || emit(last);
             }
+            const double req_ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_t0)
+                    .count();
+            const double show_ms = stats.decode_ms > 0.0 ? stats.decode_ms : req_ms;
+            const double show_tps = stats.decode_tok_s > 0.0
+                                        ? stats.decode_tok_s
+                                        : (show_ms > 0.0 ? (1000.0 * completion_tok / show_ms) : 0.0);
+            std::cerr << std::fixed << std::setprecision(1)
+                      << "[navisalt] req#" << req_id << (aborted ? " aborted" : " done")
+                      << ": prompt=" << prompt_tok << " gen=" << completion_tok << " tok ("
+                      << show_tps << " tok/s, " << show_ms << " ms)"
+                      << std::defaultfloat << std::endl;
             return ok;
         }
 #endif
@@ -446,11 +504,22 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             ok = !emit || emit(last);
         }
 
+        const double req_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_t0)
+                .count();
+        const double req_tps = req_ms > 0.0 ? (1000.0 * completion_tokens / req_ms) : 0.0;
+        std::cerr << std::fixed << std::setprecision(1)
+                  << "[navisalt] req#" << req_id << (ok ? " done" : " aborted")
+                  << ": prompt=" << prompt_tokens << " gen=" << completion_tokens << " tok ("
+                  << req_tps << " tok/s, " << req_ms << " ms)"
+                  << std::defaultfloat << std::endl;
+
         complete_slot();
         return ok;
     };
 
-    navisalt::HttpServer server(host, port, model_id, gen_fn, api_key, max_seq);
+    navisalt::HttpServer server(host, port, model_id, gen_fn, effective_key, max_seq,
+                                default_temp, top_p, top_k);
 
     g_serve_stop.store(false, std::memory_order_relaxed);
     struct sigaction sa {};
@@ -466,14 +535,80 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
         std::cerr << "error: failed to bind http://" << host << ":" << port << "\n";
         return 1;
     }
-    std::cout << "navisalt serve listening on http://" << host << ":" << server.bound_port()
+    const int bound_port = server.bound_port();
+    std::cout << "navisalt serve listening on http://" << host << ":" << bound_port
               << std::endl;
+    std::cerr << "[navisalt] server ready: http://" << host << ":" << bound_port
+              << "/ (WebUI) | API: /v1/chat/completions, /v1/messages, /v1/models"
+              << " | /health | /metrics (Ctrl+C to stop)" << std::endl;
 
     while (!g_serve_stop.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+    std::cerr << "[navisalt] shutting down..." << std::endl;
     server.stop();
     return 0;
+}
+
+int cmd_tui(int argc, char** argv) {
+    std::string preset_arg;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--preset") {
+            if (i + 1 >= argc) {
+                std::cerr << "error: missing value for --preset\n";
+                return 1;
+            }
+            preset_arg = argv[++i];
+        } else {
+            std::cerr << "error: unknown flag for tui: " << arg << "\n";
+            return 1;
+        }
+    }
+    navisalt::ServePreset preset;
+    std::string preset_path;
+    const auto hw = navisalt::probe_cpu();
+    if (hw.physical_cores >= 1 && hw.physical_cores <= 256) {
+        preset.threads = static_cast<int>(hw.physical_cores);
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(navisalt::expand_user_path(preset.model), ec)) {
+        const auto found = navisalt::discover_model_dirs();
+        if (!found.empty()) preset.model = found.front();
+    }
+    if (!preset_arg.empty()) {
+        preset_path = navisalt::resolve_preset_path(preset_arg);
+        if (std::filesystem::exists(preset_path, ec)) {
+            std::string err;
+            if (!navisalt::load_serve_preset(preset_path, preset, &err)) {
+                std::cerr << "error: failed to load preset '" << preset_path << "': " << err << "\n";
+                return 1;
+            }
+        } else {
+            preset.name = std::filesystem::path(preset_path).stem().string();
+        }
+    }
+    const navisalt::TuiResult res = navisalt::run_navisalt_tui(preset, preset_path);
+    if (res.action != navisalt::TuiAction::RUN_SERVER) return 0;
+
+    navisalt::serving::KvPoolConfig kv_cfg;
+    kv_cfg.total_blocks = res.preset.kv_blocks;
+    std::string api_key = res.preset.api_key;
+    if (api_key.empty()) {
+        if (const char* env_key = std::getenv("NAVISALT_API_KEY")) api_key = env_key;
+    }
+    std::cerr << "[navisalt] launching: "
+              << navisalt::format_serve_command(res.preset, res.saved_path) << std::endl;
+    if (!navisalt::is_loopback_host(res.preset.host) && !api_key.empty()) {
+        std::cerr << "[navisalt] API key active for non-loopback bind (" << res.preset.host << ")";
+        if (!res.saved_path.empty()) std::cerr << " (saved in " << res.saved_path << ")";
+        std::cerr << std::endl;
+    }
+    return cmd_serve(res.preset.host, res.preset.port, res.preset.model,
+                     res.preset.max_slots, res.preset.max_queue, kv_cfg,
+                     res.preset.max_seq, res.preset.reserve_mib, res.preset.threads,
+                     res.preset.no_think, res.preset.sieve, api_key, res.preset.spec,
+                     res.preset.temp, res.preset.top_p, res.preset.top_k);
 }
 
 int cmd_inspect(const std::string& raw_target) {
@@ -508,10 +643,17 @@ int cmd_inspect(const std::string& raw_target) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
+        if (::isatty(STDIN_FILENO) && ::isatty(STDOUT_FILENO)) {
+            return cmd_tui(argc, argv);
+        }
         print_usage();
-        return 1;
+        return 0;
     }
     const std::string cmd = argv[1];
+    if (cmd == "-h" || cmd == "--help" || cmd == "help") {
+        print_usage();
+        return 0;
+    }
     std::string plugin_dir = default_plugin_dir(argv[0]);
     std::string model_dir;
     std::string out_path;
@@ -549,6 +691,9 @@ int main(int argc, char** argv) {
         }
         return cmd_inspect(argv[2]);
     }
+    if (cmd == "tui" || cmd == "interface") {
+        return cmd_tui(argc, argv);
+    }
     if (cmd == "serve") {
         std::string host = "127.0.0.1";
         int port = 8080;
@@ -560,10 +705,48 @@ int main(int argc, char** argv) {
         int threads = 6;
         bool no_think = false;
         bool use_sieve = false;
+        std::string spec_mode = "none";
+        float default_temp = 0.0f;
+        float top_p = 0.95f;
+        int top_k = 20;
         std::string api_key;
         if (const char* env_key = std::getenv("NAVISALT_API_KEY")) api_key = env_key;
         navisalt::serving::KvPoolConfig kv_cfg;
         kv_cfg.total_blocks = 256;
+
+        // First pass: load --preset if provided so CLI flags override preset values.
+        for (int i = 2; i < argc; ++i) {
+            if (std::string(argv[i]) == "--preset") {
+                if (i + 1 >= argc) {
+                    std::cerr << "error: missing value for --preset\n";
+                    return 1;
+                }
+                const std::string preset_path = navisalt::resolve_preset_path(argv[++i]);
+                navisalt::ServePreset preset;
+                std::string err;
+                if (!navisalt::load_serve_preset(preset_path, preset, &err)) {
+                    std::cerr << "error: failed to load preset '" << preset_path << "': " << err << "\n";
+                    return 1;
+                }
+                host = preset.host;
+                port = preset.port;
+                serve_model_dir = preset.model;
+                max_slots = preset.max_slots;
+                max_queue = preset.max_queue;
+                kv_cfg.total_blocks = preset.kv_blocks;
+                max_seq = preset.max_seq;
+                reserve_mib = preset.reserve_mib;
+                threads = preset.threads;
+                no_think = preset.no_think;
+                use_sieve = preset.sieve;
+                spec_mode = preset.spec;
+                default_temp = preset.temp;
+                top_p = preset.top_p;
+                top_k = preset.top_k;
+                if (!preset.api_key.empty()) api_key = preset.api_key;
+            }
+        }
+
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             auto take_string = [&](std::string& dst) -> bool {
@@ -603,7 +786,28 @@ int main(int argc, char** argv) {
                 dst = static_cast<size_t>(parsed);
                 return true;
             };
-            if (arg == "--host") {
+            auto take_float = [&](float& dst, float lo, bool lo_inc, float hi,
+                                  const char* expected) -> bool {
+                if (i + 1 >= argc) {
+                    std::cerr << "error: missing value for " << arg << "\n";
+                    return false;
+                }
+                const std::string val = argv[++i];
+                if (!parse_float_arg(val, lo, lo_inc, hi, dst)) {
+                    invalid_arg(arg, val, expected);
+                    return false;
+                }
+                return true;
+            };
+            if (arg == "--preset") {
+                ++i;
+            } else if (arg == "--temp") {
+                if (!take_float(default_temp, 0.0f, true, 2.0f, "0.0..2.0")) return 1;
+            } else if (arg == "--top-p") {
+                if (!take_float(top_p, 0.0f, false, 1.0f, "(0.0, 1.0]")) return 1;
+            } else if (arg == "--top-k") {
+                if (!take_int(top_k, 0, std::numeric_limits<int>::max(), ">= 0")) return 1;
+            } else if (arg == "--host") {
                 if (!take_string(host)) return 1;
             } else if (arg == "--port") {
                 if (!take_int(port, 0, 65535, "0..65535")) return 1;
@@ -628,10 +832,17 @@ int main(int argc, char** argv) {
                 no_think = true;
             } else if (arg == "--sieve") {
                 use_sieve = true;
+            } else if (arg == "--mtp") {
+                spec_mode = "mtp";
+            } else if (arg == "--sam-only") {
+                spec_mode = "sam-only";
+            } else if (arg == "--no-spec") {
+                spec_mode = "none";
             }
         }
         return cmd_serve(host, port, serve_model_dir, max_slots, max_queue, kv_cfg, max_seq,
-                         reserve_mib, threads, no_think, use_sieve, api_key);
+                         reserve_mib, threads, no_think, use_sieve, api_key, spec_mode,
+                         default_temp, top_p, top_k);
     }
     print_usage();
     return 1;

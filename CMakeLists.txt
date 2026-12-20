@@ -20,6 +20,7 @@ add_library(navisalt_core STATIC
     src/core/hardware_probe.cpp
     src/core/gguf_reader.cpp
     src/core/calibrator.cpp
+    src/core/preset_config.cpp
 )
 target_include_directories(navisalt_core PUBLIC include)
 target_compile_options(navisalt_core PRIVATE ${NAVISALT_CPU_FLAGS})
@@ -75,11 +76,23 @@ else()
 endif()
 
 # CLI executable
+find_library(NAVISALT_NCURSES_LIB NAMES ncursesw ncurses)
+find_path(NAVISALT_NCURSES_INC NAMES ncurses.h)
+
 add_executable(navisalt
     tools/navisalt_cli.cpp
+    tools/navisalt_tui.cpp
 )
 target_compile_options(navisalt PRIVATE ${NAVISALT_CPU_FLAGS})
 target_link_libraries(navisalt PRIVATE navisalt_core OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+if(NAVISALT_NCURSES_LIB AND NAVISALT_NCURSES_INC)
+    message(STATUS "Found ncurses: ${NAVISALT_NCURSES_LIB}")
+    target_include_directories(navisalt PRIVATE "${NAVISALT_NCURSES_INC}")
+    target_link_libraries(navisalt PRIVATE "${NAVISALT_NCURSES_LIB}")
+    target_compile_definitions(navisalt PRIVATE NAVISALT_HAS_NCURSES=1)
+else()
+    message(STATUS "ncurses not found; 'navisalt tui' will be disabled")
+endif()
 
 # Tests
 enable_testing()
@@ -100,6 +113,11 @@ add_executable(test_hardware_profile tests/test_hardware_profile.cpp)
 target_compile_options(test_hardware_profile PRIVATE ${NAVISALT_CPU_FLAGS})
 target_link_libraries(test_hardware_profile PRIVATE navisalt_core)
 add_test(NAME test_hardware_profile COMMAND test_hardware_profile)
+
+add_executable(test_preset_config tests/test_preset_config.cpp)
+target_compile_options(test_preset_config PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(test_preset_config PRIVATE navisalt_core)
+add_test(NAME test_preset_config COMMAND test_preset_config)
 
 add_executable(test_rdna2_vk_backend tests/test_rdna2_vk_backend.cpp)
 target_compile_options(test_rdna2_vk_backend PRIVATE ${NAVISALT_CPU_FLAGS})

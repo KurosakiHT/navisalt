@@ -266,6 +266,13 @@ int main() {
     std::printf("PASS: %s\n", line.c_str());
 
     std::string resp;
+    if (!raw_request(port, get_request("/"), resp) || status_of(resp) != 200 ||
+        !contains(resp, "Content-Type: text/html") || !contains(body_of(resp), "navisalt")) {
+        stop_child(pid);
+        return fail("GET / WebUI check failed");
+    }
+    std::printf("PASS: GET / serves embedded HTML WebUI\n");
+
     if (!raw_request(port, get_request("/health"), resp)) {
         stop_child(pid);
         return fail("health request failed");
@@ -448,6 +455,11 @@ int main() {
         {"serve --reserve-mib -1", {"serve", "--reserve-mib", "-1"}, "--reserve-mib"},
         {"serve --threads 0", {"serve", "--threads", "0"}, "--threads"},
         {"serve --threads 257", {"serve", "--threads", "257"}, "--threads"},
+        {"serve --temp -0.1", {"serve", "--temp", "-0.1"}, "--temp"},
+        {"serve --temp 2.5", {"serve", "--temp", "2.5"}, "--temp"},
+        {"serve --top-p 0", {"serve", "--top-p", "0"}, "--top-p"},
+        {"serve --top-p 1.5", {"serve", "--top-p", "1.5"}, "--top-p"},
+        {"serve --top-k -1", {"serve", "--top-k", "-1"}, "--top-k"},
         {"calibrate --reserve-mib abc", {"calibrate", "--reserve-mib", "abc"}, "--reserve-mib"},
         {"calibrate --reserve-mib -1", {"calibrate", "--reserve-mib", "-1"}, "--reserve-mib"},
     };
@@ -455,6 +467,156 @@ int main() {
         if (expect_cli_error(c.label, c.args, c.expected) != 0) return 1;
     }
     std::printf("PASS: CLI rejects invalid numeric arguments with exit 1\n");
+
+    // Verify serve --preset loads preset and allows CLI override (--port 0 overrides 65001).
+    {
+        const std::string preset_path =
+            "/tmp/navisalt_cli_preset_" + std::to_string(::getpid()) + ".toml";
+        const int pfd = ::open(preset_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (pfd < 0) return fail("failed to create temp preset");
+        const std::string content =
+            "name = \"test-cli\"\n"
+            "model = \"\"\n"
+            "host = \"127.0.0.1\"\n"
+            "port = 65001\n"
+            "spec = \"mtp\"\n"
+            "temp = 0.80\n"
+            "top_p = 0.90\n"
+            "top_k = 30\n"
+            "max_seq = 4096\n"
+            "max_slots = 2\n"
+            "kv_blocks = 128\n";
+        const ssize_t wr = ::write(pfd, content.data(), content.size());
+        ::close(pfd);
+        if (wr != static_cast<ssize_t>(content.size())) {
+            ::unlink(preset_path.c_str());
+            return fail("failed to write temp preset");
+        }
+        int pp[2];
+        if (::pipe(pp) != 0) {
+            ::unlink(preset_path.c_str());
+            return fail("preset pipe failed");
+        }
+        const pid_t ppid = ::fork();
+        if (ppid < 0) {
+            ::close(pp[0]);
+            ::close(pp[1]);
+            ::unlink(preset_path.c_str());
+            return fail("preset fork failed");
+        }
+        if (ppid == 0) {
+            ::close(pp[0]);
+            if (::dup2(pp[1], STDOUT_FILENO) < 0) _exit(127);
+            ::close(pp[1]);
+            ::execl(NAVISALT_BIN, NAVISALT_BIN, "serve", "--preset", preset_path.c_str(),
+                    "--port", "0", "--temp", "1.00", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        ::close(pp[1]);
+        std::string pline;
+        const bool got_line = read_line(pp[0], pline, 10000);
+        ::close(pp[0]);
+        if (!got_line) {
+            stop_child(ppid);
+            ::unlink(preset_path.c_str());
+            return fail("timed out waiting for preset serve listen line");
+        }
+        const int pport = parse_bound_port(pline);
+        if (pport <= 0 || pport == 65001) {
+            stop_child(ppid);
+            ::unlink(preset_path.c_str());
+            return fail("CLI --port 0 did not override preset port");
+        }
+        std::string presp;
+        if (!raw_request(pport, get_request("/health"), presp) || status_of(presp) != 200 ||
+            !contains(body_of(presp), "\"default_temp\":1.00") ||
+            !contains(body_of(presp), "\"top_p\":0.90") ||
+            !contains(body_of(presp), "\"top_k\":30")) {
+            stop_child(ppid);
+            ::unlink(preset_path.c_str());
+            return fail("preset serve /health sampling defaults mismatch");
+        }
+        ::kill(ppid, SIGTERM);
+        int pstatus = 0;
+        if (!wait_for_exit(ppid, &pstatus, 5000) || !WIFEXITED(pstatus) ||
+            WEXITSTATUS(pstatus) != 0) {
+            stop_child(ppid);
+            ::unlink(preset_path.c_str());
+            return fail("preset serve did not exit 0 on SIGTERM");
+        }
+        ::unlink(preset_path.c_str());
+        std::printf("PASS: serve --preset loads preset and respects CLI override\n");
+    }
+
+    // Verify non-loopback serve auto-generates an API key and enforces Bearer auth.
+    {
+        int out_p[2], err_p[2];
+        if (::pipe(out_p) != 0 || ::pipe(err_p) != 0) return fail("non-loopback pipe failed");
+        const pid_t npid = ::fork();
+        if (npid < 0) return fail("non-loopback fork failed");
+        if (npid == 0) {
+            ::unsetenv("NAVISALT_API_KEY");
+            ::close(out_p[0]);
+            ::close(err_p[0]);
+            if (::dup2(out_p[1], STDOUT_FILENO) < 0 || ::dup2(err_p[1], STDERR_FILENO) < 0)
+                _exit(127);
+            ::close(out_p[1]);
+            ::close(err_p[1]);
+            ::execl(NAVISALT_BIN, NAVISALT_BIN, "serve", "--host", "0.0.0.0", "--port", "0",
+                    static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        ::close(out_p[1]);
+        ::close(err_p[1]);
+        std::string nline, eline, gen_key;
+        const bool got_out = read_line(out_p[0], nline, 10000);
+        for (int tries = 0; tries < 5 && gen_key.empty(); ++tries) {
+            if (!read_line(err_p[0], eline, 5000)) break;
+            const std::string marker = "auto-generated API key: ";
+            const size_t pos = eline.find(marker);
+            if (pos != std::string::npos) {
+                gen_key = eline.substr(pos + marker.size());
+                while (!gen_key.empty() && (gen_key.back() == '\r' || gen_key.back() == '\n'))
+                    gen_key.pop_back();
+            }
+        }
+        const std::string prefix = "navisalt serve listening on http://0.0.0.0:";
+        const int nport = (got_out && nline.rfind(prefix, 0) == 0)
+                              ? std::atoi(nline.c_str() + prefix.size())
+                              : 0;
+        if (nport <= 0 || gen_key.rfind("ns_", 0) != 0 || gen_key.size() != 51) {
+            stop_child(npid);
+            ::close(out_p[0]);
+            ::close(err_p[0]);
+            return fail("non-loopback serve did not emit valid auto-generated API key");
+        }
+        std::string unauth, authed;
+        const std::string auth_req =
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer " + gen_key +
+            "\r\nConnection: close\r\n\r\n";
+        if (!raw_request(nport, get_request("/v1/models"), unauth) || status_of(unauth) != 401) {
+            stop_child(npid);
+            ::close(out_p[0]);
+            ::close(err_p[0]);
+            return fail("non-loopback serve did not reject unauthenticated /v1/models");
+        }
+        if (!raw_request(nport, auth_req, authed) || status_of(authed) != 200) {
+            stop_child(npid);
+            ::close(out_p[0]);
+            ::close(err_p[0]);
+            return fail("non-loopback serve did not accept auto-generated API key");
+        }
+        ::kill(npid, SIGTERM);
+        int nstatus = 0;
+        const bool exited = wait_for_exit(npid, &nstatus, 5000);
+        ::close(out_p[0]);
+        ::close(err_p[0]);
+        if (!exited || !WIFEXITED(nstatus) || WEXITSTATUS(nstatus) != 0) {
+            stop_child(npid);
+            return fail("non-loopback serve did not exit 0 on SIGTERM");
+        }
+        std::printf("PASS: non-loopback serve auto-generates API key and enforces auth\n");
+    }
 
     const navisalt::ProcessMemStats mem = navisalt::probe_process_mem();
     std::printf("PASS: test_cli_serve (VmRSS=%llu kB, VmSwap=%llu kB)\n",

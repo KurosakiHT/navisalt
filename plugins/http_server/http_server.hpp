@@ -51,7 +51,8 @@ struct ServerMetrics {
 class HttpServer {
 public:
     HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
-               std::string api_key = "", int max_tokens_limit = 2048);
+               std::string api_key = "", int max_tokens_limit = 2048,
+               float default_temp = 0.0f, float default_top_p = 0.95f, int default_top_k = 20);
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;
@@ -95,6 +96,9 @@ private:
     GenerateFn gen_fn_;
     std::string api_key_;
     int max_tokens_limit_ = 2048;
+    float default_temp_ = 0.0f;
+    float default_top_p_ = 0.95f;
+    int default_top_k_ = 20;
 
     std::atomic<bool> running_{false};
     int listen_fd_ = -1;

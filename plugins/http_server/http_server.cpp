@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "webui_html.hpp"
 
 #include "navisalt/hardware_probe.hpp"
 
@@ -401,7 +402,7 @@ std::string flatten_prompt(const JsonValue& root, const std::vector<std::pair<st
 }
 
 bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style,
-                        int max_tokens_limit, ChatRequest& req) {
+                        int max_tokens_limit, float default_temp, ChatRequest& req) {
     if (max_tokens_limit <= 0) return false;
     JsonValue root;
     JsonParser parser(body);
@@ -417,7 +418,7 @@ bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style,
                             &req.max_tokens)) {
         return false;
     }
-    if (!float_field_in_range(root, "temperature", 0.0f, &req.temperature)) return false;
+    if (!float_field_in_range(root, "temperature", default_temp, &req.temperature)) return false;
     req.stream = bool_field(root, "stream", false);
     req.prompt = flatten_prompt(root, {});
     return true;
@@ -473,13 +474,17 @@ bool constant_time_equal(const std::string& a, const std::string& b) {
 } // namespace
 
 HttpServer::HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
-                       std::string api_key, int max_tokens_limit)
+                       std::string api_key, int max_tokens_limit,
+                       float default_temp, float default_top_p, int default_top_k)
     : host_(std::move(host)),
       port_(port),
       model_id_(std::move(model_id)),
       gen_fn_(std::move(gen_fn)),
       api_key_(std::move(api_key)),
-      max_tokens_limit_(max_tokens_limit > 0 ? max_tokens_limit : 2048) {}
+      max_tokens_limit_(max_tokens_limit > 0 ? max_tokens_limit : 2048),
+      default_temp_(default_temp),
+      default_top_p_(default_top_p),
+      default_top_k_(default_top_k) {}
 
 HttpServer::~HttpServer() {
     stop();
@@ -756,9 +761,11 @@ void HttpServer::handle_client(int fd) {
         header_map[key] = value.substr(vstart, vend - vstart);
     }
 
-    // /health stays unauthenticated for liveness probes; every other endpoint
-    // requires the configured API key.
-    if (!api_key_.empty() && target != "/health" && !authorized(header_map)) {
+    // /, /index.html, and /health stay unauthenticated for browser UI and liveness
+    // probes; every other endpoint requires the configured API key.
+    const bool public_get =
+        (method == "GET") && (target == "/health" || target == "/" || target == "/index.html");
+    if (!api_key_.empty() && !public_get && !authorized(header_map)) {
         send_error(fd, 401, "Unauthorized", "invalid or missing API key");
         cleanup();
         return;
@@ -872,6 +879,14 @@ bool HttpServer::generate(const ChatRequest& req,
 
 void HttpServer::handle_request(int fd, const std::string& method, const std::string& path,
                                 const std::string& body) {
+    if (path == "/" || path == "/index.html") {
+        if (method != "GET") {
+            send_error(fd, 405, "Method Not Allowed", "method not allowed");
+            return;
+        }
+        send_response(fd, 200, "OK", "text/html; charset=utf-8", kWebUiHtml);
+        return;
+    }
     if (path == "/health") {
         if (method != "GET") {
             send_error(fd, 405, "Method Not Allowed", "method not allowed");
@@ -921,10 +936,14 @@ void HttpServer::handle_health(int fd) {
     const ProcessMemStats mem = probe_process_mem();
     uint64_t evicted_kib = 0;
     if (!read_amd_evicted_vram_kib(&evicted_kib)) evicted_kib = 0;
+    char tbuf[64];
+    std::snprintf(tbuf, sizeof(tbuf), ",\"default_temp\":%.2f,\"top_p\":%.2f,\"top_k\":%d",
+                  static_cast<double>(default_temp_), static_cast<double>(default_top_p_),
+                  default_top_k_);
     std::string body = "{\"status\":\"ok\",\"model\":\"" + json_escape(model_id_) +
                        "\",\"vm_rss_kb\":" + std::to_string(mem.vm_rss_kb) +
                        ",\"vm_swap_kb\":" + std::to_string(mem.vm_swap_kb) +
-                       ",\"amd_evicted_vram_kib\":" + std::to_string(evicted_kib) + "}";
+                       ",\"amd_evicted_vram_kib\":" + std::to_string(evicted_kib) + tbuf + "}";
     send_response(fd, 200, "OK", "application/json", body);
 }
 
@@ -968,7 +987,7 @@ void HttpServer::handle_models(int fd) {
 
 void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     ChatRequest req;
-    if (!parse_chat_request(body, ChatRequest::OPENAI, max_tokens_limit_, req)) {
+    if (!parse_chat_request(body, ChatRequest::OPENAI, max_tokens_limit_, default_temp_, req)) {
         send_error(fd, 400, "Bad Request", "invalid JSON chat completion request");
         return;
     }
@@ -1044,7 +1063,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
 void HttpServer::handle_messages(int fd, const std::string& body) {
     ChatRequest req;
-    if (!parse_chat_request(body, ChatRequest::ANTHROPIC, max_tokens_limit_, req)) {
+    if (!parse_chat_request(body, ChatRequest::ANTHROPIC, max_tokens_limit_, default_temp_, req)) {
         send_error(fd, 400, "Bad Request", "invalid JSON messages request");
         return;
     }
