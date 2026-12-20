@@ -49,6 +49,8 @@ int main(int argc, char **argv) try {
             number(cfg.top_p);
         else if (flag == "--top-k")
             number(cfg.top_k);
+        else if (flag == "--presence-penalty")
+            number(cfg.presence_penalty);
         else if (flag == "--seed")
             number(cfg.seed);
         else if (flag == "--max-seq")
@@ -69,7 +71,8 @@ int main(int argc, char **argv) try {
     if (cfg.model_dir.empty() || prompt.empty())
         throw std::invalid_argument(
             "Usage: navisalt_run --model DIR (--prompt TEXT | --prompt-file PATH) [--mtp | --sam-only | "
-            "--no-spec] [--token-ids FILE] [--gen N] [--temp T] [--top-p P] [--top-k K] [--seed S] "
+            "--no-spec] [--token-ids FILE] [--gen N] [--temp T] [--top-p P] [--top-k K] "
+            "[--presence-penalty F] [--seed S] "
             "[--raw] [--no-think] [--sieve] [--threads N] [--max-seq N] [--reserve-mib N]");
     // Benchmark output includes the per-component decode timing breakdown.
     cfg.profile = true;

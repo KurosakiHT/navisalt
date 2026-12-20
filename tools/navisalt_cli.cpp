@@ -127,7 +127,7 @@ void print_usage() {
               << "  navisalt inspect-model <path-to-gguf-or-dir>\n"
               << "  navisalt serve [--preset <name|file>] [--host <ip>] [--port <N>] [--model <dir>] [--max-slots <N>] [--max-queue <N>]\n"
               << "                 [--kv-blocks <N>] [--max-seq <N>] [--max-tokens <N>] [--reserve-mib <N>] [--threads <N>]\n"
-              << "                 [--temp <T>] [--top-p <P>] [--top-k <K>]\n"
+              << "                 [--temp <T>] [--top-p <P>] [--top-k <K>] [--presence-penalty <F>]\n"
               << "                 [--mtp | --sam-only | --no-spec] [--no-think] [--sieve]\n"
               << "                 [--api-key <key>]   (or NAVISALT_API_KEY; auto-generated for non-loopback binds)\n";
 }
@@ -301,7 +301,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
               int max_seq, int reserve_mib, int threads, bool no_think, bool use_sieve,
               const std::string& api_key, const std::string& spec_mode = "none",
               float default_temp = 0.0f, float top_p = 0.95f, int top_k = 20,
-              int max_tokens = 0) {
+              int max_tokens = 0, float presence_penalty = 0.0f) {
     std::string effective_key = api_key;
     if (!navisalt::is_loopback_host(host) && effective_key.empty()) {
         effective_key = navisalt::generate_api_key();
@@ -330,6 +330,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             cfg.no_think = no_think;
             cfg.top_p = top_p;
             cfg.top_k = top_k;
+            cfg.presence_penalty = presence_penalty;
             if (spec_mode == "mtp") cfg.spec_mode = navisalt::qwen4::SpecMode::MTP;
             else if (spec_mode == "sam-only") cfg.spec_mode = navisalt::qwen4::SpecMode::SAM_ONLY;
             else cfg.spec_mode = navisalt::qwen4::SpecMode::NONE;
@@ -339,6 +340,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                       << ", temp=" << default_temp
                       << ", top_p=" << top_p
                       << ", top_k=" << top_k
+                      << ", presence_penalty=" << presence_penalty
                       << ", max_seq=" << max_seq;
             if (max_tokens > 0) std::cerr << ", max_tokens=" << max_tokens;
             std::cerr << ", reserve=" << reserve_mib << " MiB"
@@ -626,7 +628,7 @@ int cmd_tui(int argc, char** argv) {
                      res.preset.max_seq, res.preset.reserve_mib, res.preset.threads,
                      res.preset.no_think, res.preset.sieve, api_key, res.preset.spec,
                      res.preset.temp, res.preset.top_p, res.preset.top_k,
-                     res.preset.max_tokens);
+                     res.preset.max_tokens, res.preset.presence_penalty);
 }
 
 int cmd_inspect(const std::string& raw_target) {
@@ -728,6 +730,7 @@ int main(int argc, char** argv) {
         float default_temp = 0.0f;
         float top_p = 0.95f;
         int top_k = 20;
+        float presence_penalty = 0.0f;
         std::string api_key;
         if (const char* env_key = std::getenv("NAVISALT_API_KEY")) api_key = env_key;
         navisalt::serving::KvPoolConfig kv_cfg;
@@ -763,6 +766,7 @@ int main(int argc, char** argv) {
                 default_temp = preset.temp;
                 top_p = preset.top_p;
                 top_k = preset.top_k;
+                presence_penalty = preset.presence_penalty;
                 if (!preset.api_key.empty()) api_key = preset.api_key;
             }
         }
@@ -827,6 +831,8 @@ int main(int argc, char** argv) {
                 if (!take_float(top_p, 0.0f, false, 1.0f, "(0.0, 1.0]")) return 1;
             } else if (arg == "--top-k") {
                 if (!take_int(top_k, 0, std::numeric_limits<int>::max(), ">= 0")) return 1;
+            } else if (arg == "--presence-penalty") {
+                if (!take_float(presence_penalty, 0.0f, true, 2.0f, "0.0..2.0")) return 1;
             } else if (arg == "--host") {
                 if (!take_string(host)) return 1;
             } else if (arg == "--port") {
@@ -869,7 +875,7 @@ int main(int argc, char** argv) {
         }
         return cmd_serve(host, port, serve_model_dir, max_slots, max_queue, kv_cfg, max_seq,
                          reserve_mib, threads, no_think, use_sieve, api_key, spec_mode,
-                         default_temp, top_p, top_k, max_tokens);
+                         default_temp, top_p, top_k, max_tokens, presence_penalty);
     }
     print_usage();
     return 1;

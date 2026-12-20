@@ -48,6 +48,7 @@ enum FieldId {
     F_TEMP,
     F_TOP_P,
     F_TOP_K,
+    F_PRESENCE,
     F_MAX_SEQ,
     F_MAX_TOKENS,
     F_HOST,
@@ -214,6 +215,7 @@ std::string field_label(int id) {
         case F_TEMP: return "Temperature";
         case F_TOP_P: return "Top-P";
         case F_TOP_K: return "Top-K";
+        case F_PRESENCE: return "Presence Penalty";
         case F_MAX_SEQ: return "Input Context (max_seq)";
         case F_MAX_TOKENS: return "Output Limit (max_tokens)";
         case F_HOST: return "Bind Host";
@@ -238,6 +240,7 @@ std::string field_value(const ServePreset& p, int id) {
         case F_TEMP: return fmt_float2(p.temp);
         case F_TOP_P: return fmt_float2(p.top_p);
         case F_TOP_K: return std::to_string(p.top_k);
+        case F_PRESENCE: return fmt_float2(p.presence_penalty);
         case F_MAX_SEQ: return std::to_string(p.max_seq);
         case F_MAX_TOKENS: return std::to_string(p.max_tokens);
         case F_HOST: return p.host;
@@ -262,6 +265,7 @@ std::string field_hint(int id) {
         case F_TEMP: return "Left/Right/Space: cycle 0.00..1.20  |  Enter: custom (0.0..2.0)";
         case F_TOP_P: return "Left/Right/Space: cycle 0.50..1.00  |  Enter: custom (0.01..1.00)";
         case F_TOP_K: return "Left/Right/Space: cycle 0..100  |  Enter: custom (>= 0)";
+        case F_PRESENCE: return "Left/Right/Space: cycle 0.00..2.00  |  Enter: custom (0.0..2.0)";
         case F_MAX_SEQ: return "Left/Right: cycle 2048..262144  |  Enter: custom integer";
         case F_MAX_TOKENS: return "Left/Right: cycle 256..32768  |  Enter: custom (1..max_seq)";
         case F_HOST: return "Enter: edit bind IP (non-loopback auto-generates API key)";
@@ -467,6 +471,7 @@ void cycle_field(ServePreset& p, int id, int dir, const std::vector<std::string>
     static const std::array<const char*, 3> kSpecs = {"mtp", "sam-only", "none"};
     static const std::vector<float> kTemps = {0.0f, 0.2f, 0.4f, 0.6f, 0.7f, 0.8f, 1.0f, 1.2f};
     static const std::vector<float> kTopPs = {0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 1.00f};
+    static const std::vector<float> kPresence = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f};
     static const std::vector<int> kTopKs = {0, 10, 20, 40, 50, 80, 100};
     static const std::vector<int> kContexts = {2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144};
     static const std::vector<int> kMaxTokens = {256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
@@ -508,6 +513,9 @@ void cycle_field(ServePreset& p, int id, int dir, const std::vector<std::string>
             break;
         case F_TOP_K:
             p.top_k = cycle_int(kTopKs, p.top_k, dir);
+            break;
+        case F_PRESENCE:
+            p.presence_penalty = cycle_float(kPresence, p.presence_penalty, dir);
             break;
         case F_MAX_SEQ:
             p.max_seq = cycle_int(kContexts, p.max_seq, dir);
@@ -626,6 +634,17 @@ void apply_field_value(ServePreset& p, int id, const std::string& input,
                 status_err = true;
             }
             break;
+        case F_PRESENCE: {
+            float fval = 0.0f;
+            if (parse_float_range(input, 0.0f, true, 2.0f, fval)) {
+                p.presence_penalty = fval;
+                status = "Presence penalty updated";
+            } else {
+                status = "Invalid presence_penalty (expected 0.0..2.0)";
+                status_err = true;
+            }
+            break;
+        }
         case F_MAX_SEQ:
             if (parse_int_range(input, 1, std::numeric_limits<int>::max(), ival)) {
                 p.max_seq = ival;

@@ -174,6 +174,37 @@ inline double uniform01(std::mt19937_64& rng) noexcept {
     return static_cast<double>(rng() >> 11) * (1.0 / 9007199254740992.0);
 }
 
+// Subtract a presence penalty once for each distinct token in the recent
+// history window. token_ids maps logits indices to vocabulary ids; null means
+// index == token id. Applied before top-k/top-p truncation and temperature.
+inline void apply_presence_penalty(float* logits, int logits_count,
+                                   const int32_t* token_ids, const int32_t* history,
+                                   int history_len, float penalty, int window = 256) {
+    if (!logits || logits_count <= 0 || !history || history_len <= 0 ||
+        !(penalty > 0.0f) || !std::isfinite(penalty))
+        return;
+    if (window <= 0) window = history_len;
+    const int start = history_len > window ? history_len - window : 0;
+    std::vector<int32_t> seen;
+    seen.reserve(static_cast<std::size_t>(history_len - start));
+    for (int i = history_len - 1; i >= start; --i) {
+        const int32_t token = history[i];
+        if (token < 0) continue;
+        if (std::find(seen.begin(), seen.end(), token) != seen.end()) continue;
+        seen.push_back(token);
+        if (!token_ids) {
+            if (token < logits_count) logits[token] -= penalty;
+            continue;
+        }
+        for (int j = 0; j < logits_count; ++j) {
+            if (token_ids[j] == token) {
+                logits[j] -= penalty;
+                break;
+            }
+        }
+    }
+}
+
 // Normalized target distribution over the kept top-k/top-p support. token_ids maps
 // logits indices to vocabulary ids; null means index == token id.
 struct SamplingDistribution {

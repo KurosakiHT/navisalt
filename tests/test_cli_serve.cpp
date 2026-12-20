@@ -461,6 +461,8 @@ int main() {
         {"serve --top-p 0", {"serve", "--top-p", "0"}, "--top-p"},
         {"serve --top-p 1.5", {"serve", "--top-p", "1.5"}, "--top-p"},
         {"serve --top-k -1", {"serve", "--top-k", "-1"}, "--top-k"},
+        {"serve --presence-penalty -0.1", {"serve", "--presence-penalty", "-0.1"}, "--presence-penalty"},
+        {"serve --presence-penalty 2.5", {"serve", "--presence-penalty", "2.5"}, "--presence-penalty"},
         {"calibrate --reserve-mib abc", {"calibrate", "--reserve-mib", "abc"}, "--reserve-mib"},
         {"calibrate --reserve-mib -1", {"calibrate", "--reserve-mib", "-1"}, "--reserve-mib"},
     };

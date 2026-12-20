@@ -9,6 +9,7 @@
 
 namespace {
 
+using navisalt::spec::apply_presence_penalty;
 using navisalt::spec::SamplingDistribution;
 using navisalt::spec::build_sampling_distribution;
 using navisalt::spec::sample_distribution;
@@ -385,10 +386,42 @@ void test_batch_stochastic_frequencies() {
     }
 }
 
+void test_presence_penalty() {
+    float logits[] = {2.f, 1.f, 0.f};
+    const int32_t history[] = {0, 0, 2};
+    apply_presence_penalty(logits, 3, nullptr, history, 3, 0.5f);
+    expect(std::abs(logits[0] - 1.5f) < 1e-6f && std::abs(logits[1] - 1.f) < 1e-6f &&
+               std::abs(logits[2] + 0.5f) < 1e-6f,
+           "presence penalty subtracts once per distinct recent token");
+
+    float window_logits[] = {2.f, 1.f, 0.f};
+    const int32_t window_history[] = {0, 1, 2};
+    apply_presence_penalty(window_logits, 3, nullptr, window_history, 3, 0.5f, 2);
+    expect(std::abs(window_logits[0] - 2.f) < 1e-6f &&
+               std::abs(window_logits[1] - 0.5f) < 1e-6f &&
+               std::abs(window_logits[2] + 0.5f) < 1e-6f,
+           "presence penalty respects the recent-token window");
+
+    float mapped[] = {1.f, 2.f, 3.f};
+    const int32_t token_ids[] = {10, 20, 30};
+    const int32_t mapped_history[] = {10, 30, 99};
+    apply_presence_penalty(mapped, 3, token_ids, mapped_history, 3, 0.25f);
+    expect(std::abs(mapped[0] - 0.75f) < 1e-6f && std::abs(mapped[1] - 2.f) < 1e-6f &&
+               std::abs(mapped[2] - 2.75f) < 1e-6f,
+           "presence penalty maps token ids into shortlist logits");
+
+    float unchanged[] = {4.f, 3.f};
+    apply_presence_penalty(unchanged, 2, nullptr, history, 3, 0.f);
+    apply_presence_penalty(unchanged, 2, nullptr, nullptr, 0, 1.f);
+    expect(unchanged[0] == 4.f && unchanged[1] == 3.f,
+           "presence penalty is a no-op for zero penalty or empty history");
+}
+
 } // namespace
 
 int main() {
     test_distribution_builder();
+    test_presence_penalty();
     test_rejection_distribution();
     test_batch_verification();
     test_batch_stochastic_frequencies();

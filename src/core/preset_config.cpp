@@ -374,6 +374,11 @@ bool validate_serve_preset(const ServePreset& preset, std::string* err) {
         set_err(err, "top_k must be >= 0");
         return false;
     }
+    if (!std::isfinite(preset.presence_penalty) || preset.presence_penalty < 0.0f ||
+        preset.presence_penalty > 2.0f) {
+        set_err(err, "presence_penalty must be in 0.0..2.0");
+        return false;
+    }
     if (preset.max_seq < 1) {
         set_err(err, "max_seq must be >= 1");
         return false;
@@ -432,6 +437,7 @@ bool save_serve_preset(const std::string& path, const ServePreset& preset, std::
         << "temp = " << fmt_float(preset.temp) << "\n"
         << "top_p = " << fmt_float(preset.top_p) << "\n"
         << "top_k = " << preset.top_k << "\n"
+        << "presence_penalty = " << fmt_float(preset.presence_penalty) << "\n"
         << "max_seq = " << preset.max_seq << "\n"
         << "max_tokens = " << preset.max_tokens << "\n"
         << "reserve_mib = " << preset.reserve_mib << "\n"
@@ -500,6 +506,9 @@ bool load_serve_preset(const std::string& path, ServePreset& out, std::string* e
             if (!parse_toml_i64(val, 0, std::numeric_limits<int>::max(), i64, err, lineno, key))
                 return false;
             parsed.top_k = static_cast<int>(i64);
+        } else if (key == "presence_penalty") {
+            if (!parse_toml_float(val, 0.0f, true, 2.0f, parsed.presence_penalty, err, lineno, key))
+                return false;
         } else if (key == "max_seq") {
             if (!parse_toml_i64(val, 1, std::numeric_limits<int>::max(), i64, err, lineno, key))
                 return false;
@@ -559,6 +568,7 @@ std::string format_serve_command(const ServePreset& preset, const std::string& p
         << " --temp " << fmt_float(preset.temp)
         << " --top-p " << fmt_float(preset.top_p)
         << " --top-k " << preset.top_k
+        << " --presence-penalty " << fmt_float(preset.presence_penalty)
         << " --max-seq " << preset.max_seq
         << " --max-tokens " << preset.max_tokens
         << " --reserve-mib " << preset.reserve_mib
