@@ -83,6 +83,7 @@ target_link_libraries(navisalt PRIVATE navisalt_core OpenMP::OpenMP_CXX ${CMAKE_
 
 # Tests
 enable_testing()
+add_subdirectory(plugins/model_qwen4)
 
 add_executable(test_plugin_abi tests/test_plugin_abi.cpp)
 target_compile_options(test_plugin_abi PRIVATE ${NAVISALT_CPU_FLAGS})
