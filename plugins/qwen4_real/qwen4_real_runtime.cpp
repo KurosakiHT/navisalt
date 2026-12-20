@@ -2,6 +2,7 @@
 #include "qwen4_real_runtime.hpp"
 #include "../hip_a2/hip_a2_api.h"
 #include "../hip_fused/hip_fused_api.h"
+#include "../hip_mtp/hip_mtp_api.h"
 #include "a2_avx2_kernels.hpp"
 #include "bpe_tokenizer.hpp"
 #include "navisalt/hardware_probe.hpp"
@@ -35,24 +36,9 @@ constexpr int D = 2048, H = 4 * D, V = 248320;
 constexpr size_t bytes(int r, int c) {
     return a2::a2_matrix_bytes(r, c, a2::kA28lTileBytes);
 }
-float sigmoid(float x) {
-    return 1.f / (1.f + std::exp(-x));
-}
 const float *fp(const TensorRef &t) {
     require(t.ggml_type == 0 && t.valid(), "Expected F32 " + t.name);
     return reinterpret_cast<const float *>(t.ptr);
-}
-float dot(const float *x, const float *y, int n) {
-    float sum = 0;
-#pragma omp simd reduction(+ : sum)
-    for (int i = 0; i < n; i++)
-        sum += x[i] * y[i];
-    return sum;
-}
-void norm(const float *x, const float *w, float *y, int n, float eps) {
-    float scale = 1.0 / std::sqrt(double(dot(x, x, n)) / n + eps);
-    for (int i = 0; i < n; i++)
-        y[i] = x[i] * scale * w[i];
 }
 size_t free_vram() {
     size_t avail, total;
@@ -131,193 +117,128 @@ struct Layer {
     float *qn = nullptr, *kn = nullptr;
     A2Index index{};
 };
-struct DraftCache {
-    std::vector<A2KV> kv;
-    // Retain the incomplete previous block across a rejected K=3 chain.
-    float raw_keys[8][128];
-    std::vector<std::array<uint16_t, 128>> pooled;
-};
-// The draft head shares the trunk embedding and LM head. All other weights
-// remain in host memory. A routed expert is three equal-sized Q8 matrices.
+// The draft head shares the trunk embedding and LM head. Its blk.40 weights,
+// routed experts, KV/index caches and K=3 scratch are device-resident and are
+// allocated before the trunk resident-expert budget is computed.
 struct Mtp {
-    static constexpr int width = 512;
-    static constexpr size_t matrix_bytes = width * D / 32 * 34;
-    struct Slot {
-        int id = -1;
-        uint64_t age = 0;
-        std::vector<uint8_t> bytes;
-    };
-    std::array<Slot, 128> pool;
-    uint64_t clock = 0;
-    int fd = -1;
-    std::array<uint64_t, 3> offsets;
-    LayerWeightManifest t;
-    DraftCache cache{};
-    TensorRef hn, en, eh, head_norm, head_down, head_up;
-    float hidden[H], mixed[D];
-    std::vector<float> logits = std::vector<float>(V);
-    int threads, base = 0;
-    float eps;
-    explicit Mtp(const Qwen4WeightManifest &model, int nt) : threads(nt), eps(model.rms_eps) {
+    static constexpr int width = NAVISALT_MTP_WIDTH;
+    static constexpr size_t matrix_bytes = NAVISALT_MTP_MATRIX_BYTES;
+    Gpu *gpu = nullptr;
+    NavisaltMtpWeights weights{};
+    int base = 0;
+    float eps = 0;
+    float *hidden, *mixed, *norm_h, *norm_e, *emb, *p, *attention, *value, *low, *gate;
+    float *inject, *route_scores, *inter, *out_tmp, *raw_keys, *query, *scores, *expert_w;
+    uint8_t *row;
+    int *selected, *expert_ids;
+    NavisaltMtpKV *kv;
+    uint16_t *pooled;
+    NavisaltMtpResult *result;
+    explicit Mtp(const Qwen4WeightManifest &model, Gpu &g, int max_seq) : gpu(&g), eps(model.rms_eps) {
         auto get = [&](std::string name, size_t elements, unsigned type = 8) {
             name = "blk.40." + name + ".weight";
-            for (auto &w : model.gguf.tensors())
-                if (w.name == name) {
+            for (auto &tensor : model.gguf.tensors())
+                if (tensor.name == name) {
                     size_t size = type == 8 ? elements / 32 * 34 : elements * (type == 30 ? 2 : 4);
-                    auto ptr = model.gguf.tensor_data(w);
-                    require(w.ggml_type == type && size == w.byte_size && ptr, "Invalid " + name);
-                    return TensorRef{name, type, w.dims, model.gguf.data_offset() + w.offset, size, ptr};
+                    auto ptr = model.gguf.tensor_data(tensor);
+                    require(tensor.ggml_type == type && size == tensor.byte_size && ptr, "Invalid " + name);
+                    return TensorRef{name, type, tensor.dims, model.gguf.data_offset() + tensor.offset, size,
+                                     ptr};
                 }
             throw std::runtime_error("Missing " + name);
         };
-        hn = get("nextn.hnorm", H, 0);
-        en = get("nextn.enorm", D, 0);
-        eh = get("nextn.eh_proj", 2 * D * D);
-        head_norm = get("nextn.hc_head_norm", H, 0);
-        head_down = get("nextn.hc_head_down", 256 * H);
-        head_up = get("nextn.hc_head_up", H * 256);
-        t.hc_attn_norm = get("hc_attn_norm", H, 0);
-        t.hc_attn_down_inj = get("hc_attn_down_inject", 260 * H);
-        t.hc_attn_up = get("hc_attn_up", H * 256);
-        t.hc_ffn_norm = get("hc_ffn_norm", H, 0);
-        t.hc_ffn_down_inj = get("hc_ffn_down_inject", 260 * H);
-        t.hc_ffn_up = get("hc_ffn_up", H * 256);
-        t.attn_q = get("attn_q", H * D);
-        t.attn_k = get("attn_k", 512 * D);
-        t.attn_v = get("attn_v", 512 * D);
-        t.attn_o = get("attn_output", D * 4096);
-        t.attn_k_norm = get("attn_k_norm", 256, 0);
-        t.attn_q_norm = get("attn_q_norm", 256, 0);
-        t.idx_k_proj = get("indexer.k_proj", 128 * D, 30);
-        t.idx_q_proj = get("indexer.q_proj", 512 * D, 30);
-        t.idx_k_norm = get("indexer.k_norm", 128, 0);
-        t.idx_q_norm = get("indexer.q_norm", 128, 0);
-        t.router = get("ffn_gate_inp", 256 * D, 0);
-        t.shexp_gate_w = get("ffn_gate_inp_shexp", D, 0);
-        t.sh_g = get("ffn_gate_shexp", width * D);
-        t.sh_u = get("ffn_up_shexp", width * D);
-        t.sh_d = get("ffn_down_shexp", width * D);
-        int j = 0;
-        for (auto name : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"})
-            offsets[j++] = get(name, 256 * width * D).abs_offset;
-        fd = open(model.gguf_path.c_str(), O_RDONLY | O_CLOEXEC);
-        require(fd >= 0, "Cannot open MTP experts");
-        posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
-    }
-    ~Mtp() {
-        if (fd >= 0)
-            close(fd);
-    }
-    const uint8_t *expert(int id) {
-        auto slot = pool.data();
-        for (auto &s : pool) {
-            if (s.id == id) {
-                s.age = ++clock;
-                return s.bytes.data();
-            }
-            if (s.age < slot->age)
-                slot = &s;
-        }
-        slot->id = -1;
-        slot->bytes.resize(3 * matrix_bytes);
-        for (int j = 0; j < 3; j++) {
-            size_t off = offsets[j] + id * matrix_bytes;
-            require(pread(fd, slot->bytes.data() + j * matrix_bytes, matrix_bytes, off) ==
-                        ssize_t(matrix_bytes),
-                    "MTP expert read failed");
-            posix_fadvise(fd, off, matrix_bytes, POSIX_FADV_DONTNEED);
-        }
-        slot->id = id;
-        slot->age = ++clock;
-        return slot->bytes.data();
-    }
-    void gemv(const uint8_t *w, const float *x, float *y, int rows, int cols) const {
-#pragma omp parallel for num_threads(threads) schedule(static)
-        for (int r = 0; r < rows; r++) {
-            auto p = w + size_t(r) * (cols / 32) * 34;
-            __m256 acc = _mm256_setzero_ps();
-            for (int j = 0; j < cols; j += 32, p += 34) {
-                uint16_t scale;
-                memcpy(&scale, p, 2);
-                __m256 block = _mm256_setzero_ps();
-                for (int k = 0; k < 32; k += 8) {
-                    auto q =
-                        _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(p + 2 + k)));
-                    block = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_loadu_ps(x + j + k), block);
-                }
-                acc = _mm256_fmadd_ps(block, _mm256_set1_ps(_cvtsh_ss(scale)), acc);
-            }
-            auto v = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
-            v = _mm_hadd_ps(v, v);
-            y[r] = _mm_cvtss_f32(_mm_hadd_ps(v, v));
-        }
-    }
-    void mix(const TensorRef &weight, const TensorRef &down, const TensorRef &up, float *inject) {
-        float x[H], low[260], gate[H];
-        for (int c = 0; c < H; c += D)
-            norm(hidden + c, fp(weight) + c, x + c, D, eps);
-        gemv(down.ptr, x, low, inject ? 260 : 256, H);
-        for (int j = 0; j < 256; j++) {
-            float a = .25f * low[j];
-            low[j] = a * sigmoid(a);
-        }
-        if (inject)
-            for (int j = 0; j < 4; j++)
-                inject[j] = 2 * sigmoid(.25f * low[256 + j]);
-        gemv(up.ptr, low, gate, H, 256);
-        std::fill_n(mixed, D, 0.f);
-        for (int j = 0; j < H; j++)
-            mixed[j % D] += .25f * x[j] * sigmoid(gate[j]);
-    }
-    void combine(const float *value, const float *inject) {
-        for (int j = 0; j < H; j++)
-            hidden[j] += inject[j / D] * value[j % D];
-    }
-    void prepare(const float *h, const float *embedding, float *p, float *inject, bool prime) {
-        float x[2 * D], normalized[H];
-        norm(h, fp(hn), normalized, H, eps);
-        norm(embedding, fp(en), x, D, eps);
-        for (int j = 0; j < H; j += D) {
-            std::copy_n(normalized + j, D, x + D);
-            gemv(eh.ptr, x, hidden + j, D, 2 * D);
-        }
-        mix(t.hc_attn_norm, t.hc_attn_down_inj, t.hc_attn_up, inject);
-        if (!prime)
-            gemv(t.attn_q.ptr, mixed, p, H, D);
-        gemv(t.attn_k.ptr, mixed, p + H, 512, D);
-        gemv(t.attn_v.ptr, mixed, p + H + 512, 512, D);
-    }
-    void finish(const float *attention, float *inject) {
-        float value[D];
-        gemv(t.attn_o.ptr, attention, value, D, 4096);
-        combine(value, inject);
-        mix(t.hc_ffn_norm, t.hc_ffn_down_inj, t.hc_ffn_up, inject);
-        std::pair<float, int> top[256];
-        auto router = fp(t.router);
-        for (int j = 0; j < 256; j++)
-            top[j] = {dot(router + j * D, mixed, D), j};
-        std::partial_sort(top, top + 8, top + 256, std::greater<>());
-        float mass = 0, peak = top[0].first;
-        for (int j = 0; j < 8; j++)
-            mass += top[j].first = std::exp(top[j].first - peak);
-        std::fill_n(value, D, 0.f);
-        auto accumulate = [&](const uint8_t *g, const uint8_t *u, const uint8_t *d, float weight) {
-            float gate[width], up[width], out[D];
-            gemv(g, mixed, gate, width, D);
-            gemv(u, mixed, up, width, D);
-            for (int j = 0; j < width; j++)
-                gate[j] *= sigmoid(gate[j]) * up[j];
-            gemv(d, gate, out, D, width);
-            for (int j = 0; j < D; j++)
-                value[j] += weight * out[j];
+        auto f32 = [&](const char *name, size_t n) {
+            auto t = get(name, n, 0);
+            return gpu->upload(t, n);
         };
-        accumulate(t.sh_g.ptr, t.sh_u.ptr, t.sh_d.ptr, sigmoid(dot(fp(t.shexp_gate_w), mixed, D)));
-        for (int j = 0; j < 8; j++) {
-            auto w = expert(top[j].second);
-            accumulate(w, w + matrix_bytes, w + 2 * matrix_bytes, top[j].first / mass);
-        }
-        combine(value, inject);
-        mix(head_norm, head_down, head_up, nullptr);
+        auto q8 = [&](const char *name, int rows, int cols) {
+            auto t = get(name, size_t(rows) * cols, 8);
+            return gpu->q8(t, rows, cols);
+        };
+        auto bf16 = [&](const char *name, int rows) {
+            auto t = get(name, size_t(rows) * D, 30);
+            require(t.ggml_type == 30 && t.byte_size == size_t(rows) * D * 2, "Invalid " + t.name);
+            return gpu->alloc<uint16_t>(size_t(rows) * D, reinterpret_cast<const uint16_t *>(t.ptr));
+        };
+        auto experts = [&](const char *name) {
+            auto t = get(name, 256ULL * width * D, 8);
+            require(t.ggml_type == 8 && t.byte_size == 256ULL * matrix_bytes, "Invalid " + t.name);
+            return gpu->alloc<uint8_t>(t.byte_size, t.ptr);
+        };
+        weights.hn = f32("nextn.hnorm", H);
+        weights.en = f32("nextn.enorm", D);
+        weights.eh = q8("nextn.eh_proj", D, 2 * D);
+        weights.head_norm = f32("nextn.hc_head_norm", H);
+        weights.head_down = q8("nextn.hc_head_down", 256, H);
+        weights.head_up = q8("nextn.hc_head_up", H, 256);
+        weights.hc_attn_norm = f32("hc_attn_norm", H);
+        weights.hc_attn_down = q8("hc_attn_down_inject", 260, H);
+        weights.hc_attn_up = q8("hc_attn_up", H, 256);
+        weights.hc_ffn_norm = f32("hc_ffn_norm", H);
+        weights.hc_ffn_down = q8("hc_ffn_down_inject", 260, H);
+        weights.hc_ffn_up = q8("hc_ffn_up", H, 256);
+        weights.attn_q = q8("attn_q", H, D);
+        weights.attn_k = q8("attn_k", 512, D);
+        weights.attn_v = q8("attn_v", 512, D);
+        weights.attn_o = q8("attn_output", D, 4096);
+        weights.attn_k_norm = f32("attn_k_norm", 256);
+        weights.attn_q_norm = f32("attn_q_norm", 256);
+        weights.idx_k_proj = bf16("indexer.k_proj", 128);
+        weights.idx_q_proj = bf16("indexer.q_proj", 512);
+        weights.idx_k_norm = f32("indexer.k_norm", 128);
+        weights.idx_q_norm = f32("indexer.q_norm", 128);
+        weights.router = f32("ffn_gate_inp", 256 * D);
+        weights.shexp_gate = f32("ffn_gate_inp_shexp", D);
+        weights.sh_g = q8("ffn_gate_shexp", width, D);
+        weights.sh_u = q8("ffn_up_shexp", width, D);
+        weights.sh_d = q8("ffn_down_shexp", D, width);
+        weights.exp_gate = experts("ffn_gate_exps");
+        weights.exp_up = experts("ffn_up_exps");
+        weights.exp_down = experts("ffn_down_exps");
+        hidden = gpu->alloc<float>(H);
+        mixed = gpu->alloc<float>(D);
+        norm_h = gpu->alloc<float>(H);
+        norm_e = gpu->alloc<float>(D);
+        emb = gpu->alloc<float>(D);
+        p = gpu->alloc<float>(9216);
+        attention = gpu->alloc<float>(4096);
+        value = gpu->alloc<float>(D);
+        low = gpu->alloc<float>(260);
+        gate = gpu->alloc<float>(H);
+        inject = gpu->alloc<float>(4);
+        route_scores = gpu->alloc<float>(256);
+        inter = gpu->alloc<float>(9 * width);
+        out_tmp = gpu->alloc<float>(9 * D);
+        expert_w = gpu->alloc<float>(9);
+        row = gpu->alloc<uint8_t>(D / 32 * 34);
+        raw_keys = gpu->alloc<float>(8 * 128);
+        int blocks = (max_seq + 3) / 4;
+        pooled = gpu->alloc<uint16_t>(size_t(blocks) * 128);
+        query = gpu->alloc<float>(512);
+        scores = gpu->alloc<float>(blocks);
+        selected = gpu->alloc<int>(512);
+        kv = gpu->alloc<NavisaltMtpKV>(max_seq);
+        expert_ids = gpu->alloc<int>(8);
+        result = gpu->alloc<NavisaltMtpResult>(1);
+    }
+    void finish() {
+        auto c = gpu->ctx;
+        auto s = gpu->stream;
+        check(navisalt_hip_a2_q8_0_gemv_async(c, weights.attn_o, attention, value, D, 4096));
+        check(navisalt_mtp_combine(s, hidden, value, inject, D));
+        check(navisalt_mtp_norm_chunks(s, hidden, weights.hc_ffn_norm, norm_h, D, 4, eps));
+        check(navisalt_hip_a2_q8_0_gemv_async(c, weights.hc_ffn_down, norm_h, low, 260, H));
+        check(navisalt_mtp_act_low(s, low, inject, 1));
+        check(navisalt_hip_a2_q8_0_gemv_async(c, weights.hc_ffn_up, low, gate, H, 256));
+        check(navisalt_mtp_mix(s, norm_h, gate, mixed, D));
+        check(navisalt_mtp_route(s, weights.router, weights.shexp_gate, mixed, route_scores, expert_ids,
+                                 expert_w, D));
+        check(navisalt_mtp_moe(s, weights, mixed, expert_ids, expert_w, inter, out_tmp, hidden, inject, D));
+        check(navisalt_mtp_norm_chunks(s, hidden, weights.head_norm, norm_h, D, 4, eps));
+        check(navisalt_hip_a2_q8_0_gemv_async(c, weights.head_down, norm_h, low, 256, H));
+        check(navisalt_mtp_act_low(s, low, nullptr, 0));
+        check(navisalt_hip_a2_q8_0_gemv_async(c, weights.head_up, low, gate, H, 256));
+        check(navisalt_mtp_mix(s, norm_h, gate, mixed, D));
     }
 };
 } // namespace
@@ -496,6 +417,8 @@ struct Qwen4RealRuntime::Impl {
                     l.delta.saved_state = gpu.alloc<uint16_t>(4 * state_size);
                 }
         }
+        if (cfg.spec_mode == SpecMode::MTP)
+            mtp = std::make_unique<Mtp>(m, gpu, cfg.max_seq);
         size_t available = free_vram(), reserve = size_t(cfg.vram_reserve_mib) << 20;
         require(available > reserve, "Insufficient VRAM for reserve");
         resident = std::min<size_t>(256, (available - reserve) / stride);
@@ -509,8 +432,6 @@ struct Qwen4RealRuntime::Impl {
                 break;
             --resident;
         }
-        if (cfg.spec_mode == SpecMode::MTP)
-            mtp = std::make_unique<Mtp>(m, cfg.threads);
         preload();
     }
     void preload() {
@@ -550,170 +471,79 @@ struct Qwen4RealRuntime::Impl {
             posix_fadvise(fd, t.exp_layer_off, n + rest, POSIX_FADV_DONTNEED);
         }
     }
-    void rope(float *x, int pos) {
-        for (int i = 0; i < 32; i++) {
-            double ang = pos / std::pow(double(m.rope_theta), double(i) / 32);
-            float cs = std::cos(ang), sn = std::sin(ang), a = x[i], b = x[i + 32];
-            x[i] = a * cs - b * sn;
-            x[i + 32] = a * sn + b * cs;
+    void draft_qsa(int pos, bool prime) {
+        auto &d = *mtp;
+        auto s = gpu.stream;
+        check(navisalt_mtp_kv_pack(s, d.kv, d.p, d.weights.attn_k_norm, m.rms_eps, m.rope_theta,
+                                   d.base + pos, pos));
+        bool indexed = cfg.max_seq - d.base > 2048;
+        if (indexed) {
+            check(navisalt_mtp_index_key(s, d.weights.idx_k_proj, d.mixed, d.raw_keys, pos, D));
+            if (pos % 4 == 3)
+                check(navisalt_mtp_index_pool(s, d.raw_keys, d.weights.idx_k_norm, d.pooled, pos,
+                                              d.base + pos - 3, m.rms_eps, m.rope_theta));
         }
-    }
-    static float pack(const float *x, int8_t *y) {
-        float peak = 0;
-        for (int i = 0; i < 256; i++)
-            peak = std::max(peak, std::abs(x[i]));
-        float scale = _cvtsh_ss(_cvtss_sh(peak / 127, 0));
-        float inv = scale ? 1.f / scale : 0;
-        for (int i = 0; i < 256; i++)
-            y[i] = std::clamp(std::lrintf(x[i] * inv), -127L, 127L);
-        return scale;
-    }
-    // Beyond the dense window QSA scores complete four-token blocks.
-    // Keep the best 512 in causal order, followed by the unpooled tail.
-    std::vector<int> select(DraftCache &l, const LayerWeightManifest &t, int pos) {
-        auto project = [&](const TensorRef &w, float *out, int rows) {
-            require(w.ggml_type == 30 && w.byte_size == size_t(rows) * D * 2 &&
-                        !quant->gemv_f32(NAVISALT_DTYPE_BF16, w.ptr, mtp->mixed, out, rows, D, cfg.threads),
-                    "Invalid QSA indexer");
-        };
-        project(t.idx_k_proj, l.raw_keys[pos % 8], 128);
-        if (pos % 4 == 3) {
-            float k[128]{};
-            for (int j = pos - 3; j <= pos; j++)
-                for (int i = 0; i < 128; i++)
-                    k[i] += .25f * l.raw_keys[j % 8][i];
-            norm(k, fp(t.idx_k_norm), k, 128, m.rms_eps);
-            rope(k, mtp->base + pos - 3);
-            auto &pooled = l.pooled.emplace_back();
-            for (int i = 0; i < 128; i++)
-                pooled[i] = _cvtss_sh(k[i], 0);
-        }
-        if (pos < 2048)
-            return {};
-        float q[512];
-        project(t.idx_q_proj, q, 512);
-        for (int i = 0; i < 512; i += 128) {
-            norm(q + i, fp(t.idx_q_norm), q + i, 128, m.rms_eps);
-            rope(q + i, mtp->base + pos);
-        }
-        std::vector<std::pair<float, int>> blocks;
-        for (int b = 0; b < int(l.pooled.size()); b++) {
-            float k[128], score = 0;
-            for (int i = 0; i < 128; i++)
-                k[i] = _cvtsh_ss(l.pooled[b][i]);
-            for (int i = 0; i < 512; i += 128)
-                score += std::max(0.f, dot(q + i, k, 128));
-            blocks.emplace_back(score / std::sqrt(128.f), b);
-        }
-        std::partial_sort(blocks.begin(), blocks.begin() + 512, blocks.end(),
-                          [](auto a, auto b) { return a.first > b.first; });
-        blocks.resize(512);
-        std::sort(blocks.begin(), blocks.end(), [](auto a, auto b) { return a.second < b.second; });
-        std::vector<int> positions;
-        positions.reserve(2051);
-        for (auto b : blocks)
-            for (int i = 0; i < 4; i++)
-                positions.push_back(4 * b.second + i);
-        for (int j = (pos + 1) / 4 * 4; j <= pos; j++)
-            positions.push_back(j);
-        return positions;
-    }
-    void draft_qsa(float *p, float *out, int pos, bool prime) {
-        auto &l = mtp->cache;
-        auto &t = mtp->t;
-        l.pooled.resize(pos / 4);
-        l.kv.resize(pos + 1);
-        auto &kv = l.kv[pos];
-        for (int h = 0; h < 2; h++) {
-            float *k = p + H + h * 256;
-            norm(k, fp(t.attn_k_norm), k, 256, m.rms_eps);
-            rope(k, mtp->base + pos);
-            kv.ks[h] = pack(k, kv.k + h * 256);
-            kv.vs[h] = pack(k + 512, kv.v + h * 256);
-        }
-        auto qw = fp(t.attn_q_norm);
-        std::vector<int> positions;
-        if (cfg.max_seq - mtp->base > 2048)
-            positions = select(l, t, pos);
         if (prime)
             return;
-        int count = positions.empty() ? pos + 1 : int(positions.size());
-#pragma omp parallel for num_threads(cfg.threads)
-        for (int h = 0; h < 16; h++) {
-            int group = h / 8;
-            float *q = p + 512 * h, *y = out + 256 * h;
-            norm(q, qw, q, 256, m.rms_eps);
-            rope(q, mtp->base + pos);
-            float scores[2051];
-            if (!positions.empty()) {
-                float peak = 0;
-                for (int i = 0; i < 256; i++)
-                    peak = std::max(peak, std::abs(q[i]));
-                if (peak > 1e-12f)
-                    for (int i = 0; i < 256; i++)
-                        q[i] = std::nearbyint(q[i] * (127.f / peak)) * (peak / 127.f);
-            }
-            for (int j = 0; j < count; j++) {
-                const auto &slot = l.kv[positions.empty() ? j : positions[j]];
-                auto k = slot.k + group * 256;
-                float sum = 0;
-#pragma omp simd reduction(+ : sum)
-                for (int d = 0; d < 256; d++)
-                    sum += q[d] * k[d];
-                scores[j] = sum * slot.ks[group] / 16;
-            }
-            float peak = *std::max_element(scores, scores + count), mass = 0;
-            for (int j = 0; j < count; j++)
-                mass += scores[j] = std::exp(scores[j] - peak);
-            std::fill_n(y, 256, 0.f);
-            for (int j = 0; j < count; j++) {
-                const auto &slot = l.kv[positions.empty() ? j : positions[j]];
-                float a = scores[j] / mass * slot.vs[group];
-                for (int d = 0; d < 256; d++)
-                    y[d] += a * slot.v[group * 256 + d];
-            }
-            for (int d = 0; d < 256; d++)
-                y[d] *= sigmoid(q[256 + d]);
+        bool sparse = indexed && pos >= 2048;
+        if (sparse) {
+            check(navisalt_mtp_index_query(s, d.weights.idx_q_proj, d.mixed, d.weights.idx_q_norm,
+                                           d.query, m.rms_eps, m.rope_theta, d.base + pos, D));
+            check(navisalt_mtp_index_scores(s, d.query, d.pooled, d.scores, pos));
+            check(navisalt_mtp_index_select(s, d.scores, d.selected, pos));
         }
+        check(navisalt_mtp_attention(s, d.kv, d.weights.attn_q_norm, d.p, d.attention, m.rms_eps,
+                                     m.rope_theta, d.base + pos, pos, sparse ? 1 : 0, d.selected));
     }
     // Position p pairs the trunk residual at p with the token at p+1.
     // Priming needs only the KV projections. Rebuild accepted draft pairs
     // from verified residuals so chained hidden states never enter history.
-    void draft_forward(const float *h, int token, int pos, bool prime) {
-        float embedding[D], p[9216], inject[4], attention[4096];
-        auto row = m.token_embd.ptr + size_t(token) * (D / 32 * 34);
-        require(!quant->dequant_row_f32(NAVISALT_DTYPE_Q8_0, row, embedding, D), "Bad draft embedding");
-        mtp->prepare(h, embedding, p, inject, prime);
-        draft_qsa(p, attention, pos - mtp->base, prime);
+    void draft_forward(int token, int pos, bool prime) {
+        auto &d = *mtp;
+        auto *row = m.token_embd.ptr + size_t(token) * (D / 32 * 34);
+        check(hipMemcpyAsync(d.row, row, D / 32 * 34, hipMemcpyHostToDevice, gpu.stream));
+        check(navisalt_mtp_embed(gpu.stream, d.row, d.emb, D));
+        check(navisalt_mtp_norm(gpu.stream, d.hidden, d.weights.hn, d.norm_h, H, m.rms_eps));
+        check(navisalt_mtp_norm(gpu.stream, d.emb, d.weights.en, d.norm_e, D, m.rms_eps));
+        check(navisalt_mtp_eh_proj(gpu.stream, d.weights.eh, d.norm_e, d.norm_h, d.hidden));
+        check(navisalt_mtp_norm_chunks(gpu.stream, d.hidden, d.weights.hc_attn_norm, d.norm_h, D, 4,
+                                       m.rms_eps));
+        check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, d.weights.hc_attn_down, d.norm_h, d.low, 260, H));
+        check(navisalt_mtp_act_low(gpu.stream, d.low, d.inject, 1));
+        check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, d.weights.hc_attn_up, d.low, d.gate, H, 256));
+        check(navisalt_mtp_mix(gpu.stream, d.norm_h, d.gate, d.mixed, D));
         if (!prime)
-            mtp->finish(attention, inject);
+            check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, d.weights.attn_q, d.mixed, d.p, H, D));
+        check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, d.weights.attn_k, d.mixed, d.p + H, 512, D));
+        check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, d.weights.attn_v, d.mixed, d.p + H + 512, 512, D));
+        draft_qsa(pos - d.base, prime);
+        if (!prime)
+            d.finish();
     }
     void prime_pairs(const int32_t *tokens, int pos, int n) {
         if (n <= 0)
             return;
-        check(navisalt_hip_a2_d2h(gpu.ctx, staging.data(), residual, n * H * sizeof(float)));
         for (int j = 0; j < n; j++)
-            if (pos + j >= mtp->base)
-                draft_forward(staging.data() + j * H, tokens[pos + j + 1], pos + j, true);
+            if (pos + j >= mtp->base) {
+                copy_device(mtp->hidden, residual + j * H, H * sizeof(float));
+                draft_forward(tokens[pos + j + 1], pos + j, true);
+            }
     }
     int chain(int last, int pos, int token, int limit, int32_t *draft, float *conf,
               const spec::TurboMtpConfig &config) {
-        check(navisalt_hip_a2_d2h(gpu.ctx, mtp->hidden, residual + last * H, H * sizeof(float)));
+        copy_device(mtp->hidden, residual + last * H, H * sizeof(float));
         float gates[] = {config.conf_k1, config.conf_k2, config.conf_k3};
         for (int j = 0; j < limit; j++) {
-            draft_forward(mtp->hidden, token, pos + j, false);
-            check(navisalt_hip_a2_h2d(gpu.ctx, gpu.x, mtp->mixed, D * sizeof(float)));
-            check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, gpu.x, gpu.y, V, D));
-            auto &logits = mtp->logits;
-            check(navisalt_hip_a2_d2h(gpu.ctx, logits.data(), gpu.y, V * sizeof(float)));
-            auto best = std::max_element(logits.begin(), logits.end());
-            double mass = 0;
-            for (float x : logits)
-                mass += std::exp(x - *best);
-            conf[j] = 1. / mass;
+            draft_forward(token, pos + j, false);
+            check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, mtp->mixed, gpu.y, V, D));
+            check(navisalt_mtp_argmax_conf(gpu.stream, gpu.y, V, mtp->result));
+            NavisaltMtpResult res{};
+            check(navisalt_hip_a2_d2h(gpu.ctx, &res, mtp->result, sizeof res));
+            conf[j] = res.conf;
             if (!(conf[j] >= gates[j]))
                 return j;
-            token = draft[j] = best - logits.begin();
+            require(res.token >= 0 && res.token < V, "Invalid draft token");
+            token = draft[j] = res.token;
         }
         return limit;
     }

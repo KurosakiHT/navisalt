@@ -2,12 +2,14 @@ if(NAVISALT_HIPCC)
     add_library(navisalt_qwen4_real STATIC qwen4_real_runtime.cpp)
     target_include_directories(navisalt_qwen4_real PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
     target_include_directories(navisalt_qwen4_real SYSTEM PRIVATE /opt/rocm/include)
+    target_include_directories(navisalt_qwen4_real PRIVATE "${CMAKE_SOURCE_DIR}/plugins/hip_mtp")
     target_compile_definitions(navisalt_qwen4_real PRIVATE __HIP_PLATFORM_AMD__)
     target_compile_options(navisalt_qwen4_real PRIVATE ${NAVISALT_CPU_FLAGS})
-    add_dependencies(navisalt_qwen4_real navisalt_hip_a2 navisalt_hip_fused)
+    add_dependencies(navisalt_qwen4_real navisalt_hip_a2 navisalt_hip_mtp navisalt_hip_fused)
     target_link_libraries(navisalt_qwen4_real PRIVATE
         navisalt_qwen4_weights navisalt_quant_a2_avx2 navisalt_quant_gguf
         "${CMAKE_BINARY_DIR}/libnavisalt_hip_a2.so"
+        "${CMAKE_BINARY_DIR}/libnavisalt_hip_mtp.so"
         "${NAVISALT_PLUGIN_DIR}/libnavisalt_hip_fused.so"
         /opt/rocm/lib/libamdhip64.so OpenMP::OpenMP_CXX)
     add_executable(navisalt_run navisalt_run.cpp)
