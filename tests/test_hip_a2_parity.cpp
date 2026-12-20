@@ -4,7 +4,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
+#include <hip/hip_runtime_api.h>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -43,8 +45,12 @@ struct Device {
     API(4l_gemv_async);
     API(moe_topk_async);
     API(q8_0_gemv_async);
+    API(q8_0_gemv_batch_async);
+    API(batch_scratch);
     API(hc_async);
 #undef API
+    using MoeFn = int (*)(NavisaltHipA2Ctx *, A2Experts, const float *, float *, const float *, uint64_t, int);
+    MoeFn fn_a2_moe = load<MoeFn>("navisalt_a2_moe");
     NavisaltHipA2Ctx *c{};
     std::vector<void *> buffers;
     Device() { check(fn_create(&c)); }
@@ -223,6 +229,144 @@ void hc(Device &d, Cache &cache, const Vec &x) {
         mixed[i % 2048] += x[i] / (1.f + std::exp(-gate[i]));
     d.compare("HC mixed", y, mixed);
 }
+void q8_batch(Device &d) {
+    constexpr int rows = 256, cols = 8192, n = 5;
+    std::vector<uint8_t> q(size_t(rows) * (cols / 32) * 34);
+    std::mt19937 rng(0x5158);
+    for (size_t b = 0; b < q.size() / 34; b++) {
+        auto block = q.data() + b * 34;
+        float scale = 0.001f + float((b * 37) % 97) * 0.00005f;
+        uint16_t bits = 0;
+        _Float16 half = _Float16(scale);
+        std::memcpy(&bits, &half, 2);
+        std::memcpy(block, &bits, 2);
+        for (int j = 0; j < 32; j++)
+            block[2 + j] = uint8_t(int((b * 17 + j * 29) % 255) - 127);
+    }
+    Vec x(size_t(n) * cols);
+    std::uniform_real_distribution<float> dist(-1.f, 1.f);
+    for (float &v : x)
+        v = dist(rng);
+    auto dm = d.upload(q.data(), q.size());
+    auto dx = d.upload(x.data(), x.size());
+    Vec ref(size_t(n) * rows), got(size_t(n) * rows);
+    for (int r = 0; r < n; r++) {
+        auto dy = d.upload<float>(nullptr, rows);
+        check(d.fn_q8_0_gemv_async(d.c, dm, dx + size_t(r) * cols, dy, rows, cols));
+        check(d.fn_d2h(d.c, ref.data() + size_t(r) * rows, dy, rows * sizeof(float)));
+    }
+    auto dy = d.upload<float>(nullptr, size_t(n) * rows);
+    check(d.fn_q8_0_gemv_batch_async(d.c, dm, dx, dy, rows, cols, n));
+    check(d.fn_d2h(d.c, got.data(), dy, got.size() * sizeof(float)));
+    require(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0,
+            "Q8_0 batch GEMV differs from per-row accumulation");
+    size_t capacity = 0;
+    float *scratch = d.fn_batch_scratch(d.c, &capacity);
+    require(scratch && capacity >= static_cast<size_t>(n) * rows, "Q8_0 batch scratch too small");
+    check(d.fn_q8_0_gemv_batch_async(d.c, dm, dx, scratch, rows, cols, n));
+    check(d.fn_d2h(d.c, got.data(), scratch, got.size() * sizeof(float)));
+    require(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0,
+            "Q8_0 scratch batch GEMV differs from per-row accumulation");
+    require(d.fn_q8_0_gemv_batch_async(d.c, dm, dx, dy, rows, cols, 0) != 0,
+            "Q8_0 batch GEMV accepted zero rows");
+    printf("Q8_0 batch GEMV matches per-row accumulation bitwise (%d x %d rows)\n", n, rows);
+}
+void cold_moe(Device &d) {
+    constexpr int D = 2048, H = 8192, B = 4;
+    // A2_8L expert: 3 matrices, each [rows/16 x cols/256] 1568-byte tiles.
+    constexpr size_t tile = 1568, stride = 1204224, matrix = 401408;
+    auto fill_a2 = [&](std::vector<uint8_t> &v, uint32_t salt) {
+        for (size_t off = 0; off < v.size(); off += tile) {
+            for (int r = 0; r < 16; r++) {
+                uint16_t scale = 0x1400; // 2^-10
+                std::memcpy(v.data() + off + 2 * r, &scale, 2);
+            }
+            for (size_t j = 32; j < tile; j++)
+                v[off + j] = uint8_t((off * 13 + j * 29 + salt * 71) & 255);
+        }
+    };
+    std::vector<uint8_t> router(256 * 64 * 34);
+    for (int r = 0; r < 256; r++)
+        for (int b = 0; b < 64; b++) {
+            auto p = router.data() + (r * 64 + b) * 34;
+            uint16_t scale = 0x3c00; // 1.0
+            std::memcpy(p, &scale, 2);
+            for (int j = 0; j < 32; j++)
+                p[2 + j] = r < 8 ? 1 : 0;
+        }
+    std::vector<uint8_t> shared(stride);
+    fill_a2(shared, 0x51);
+    std::vector<uint8_t> pool(8 * stride);
+    for (int e = 0; e < 8; e++) {
+        size_t off = size_t(e) * stride;
+        std::vector<uint8_t> tmp(stride);
+        fill_a2(tmp, uint32_t(e + 1));
+        std::memcpy(pool.data() + off, tmp.data(), stride);
+    }
+    require(stride == 3 * matrix, "unexpected A2_8L expert layout");
+    std::vector<int32_t> rank(256);
+    for (int i = 0; i < 256; i++)
+        rank[i] = i;
+    std::vector<float> gate(D, 0), inv(D, 1), shared_dn(512, 1), expert_dn(512, 1);
+    std::vector<float> x(B * D, 1.f), res0(B * H), inj(B * 4);
+    std::mt19937 rng(0xC01D);
+    std::uniform_real_distribution<float> dist(-.25f, .25f);
+    for (float &v : res0)
+        v = dist(rng);
+    for (float &v : inj)
+        v = dist(rng);
+    auto d_router = d.upload(router.data(), router.size());
+    auto d_shared = d.upload(shared.data(), shared.size());
+    auto d_hot = d.upload(pool.data(), pool.size());
+    auto d_hot3 = d.upload(pool.data(), 3 * stride);
+    auto d_x = d.upload(x.data(), x.size());
+    auto d_inj = d.upload(inj.data(), inj.size());
+    auto d_gate = d.upload(gate.data(), gate.size());
+    auto d_inv = d.upload(inv.data(), inv.size());
+    auto d_sdn = d.upload(shared_dn.data(), shared_dn.size());
+    auto d_edn = d.upload(expert_dn.data(), expert_dn.size());
+    auto d_rank = d.upload(rank.data(), rank.size());
+    void *cold_host = nullptr;
+    void *cold_dev = nullptr;
+    require(!hipHostMalloc(&cold_host, pool.size(), hipHostMallocMapped), "cold host alloc");
+    require(!hipHostGetDevicePointer(&cold_dev, cold_host, 0), "cold mapped pointer");
+    std::memcpy(cold_host, pool.data(), pool.size());
+    auto run = [&](int resident, const uint8_t *hot, const uint8_t *cold, int n, std::vector<float> &out) {
+        A2Experts e{d_router, d_shared, hot, cold, d_gate, d_inv, d_sdn, d_edn, d_rank, resident, 1, stride};
+        auto d_out = d.upload(res0.data(), res0.size());
+        check(d.fn_a2_moe(d.c, e, d_x, d_out, d_inj, 0x40A3B000ULL, n));
+        out.assign(size_t(n) * H, 0);
+        check(d.fn_d2h(d.c, out.data(), d_out, out.size() * sizeof(float)));
+        check(d.fn_sync(d.c));
+        auto elapsed = [&](int iterations) {
+            check(d.fn_event_start(d.c));
+            for (int i = 0; i < iterations; i++)
+                check(d.fn_a2_moe(d.c, e, d_x, d_out, d_inj, 0x40A3B000ULL, n));
+            float ms = 0;
+            check(d.fn_event_elapsed_ms(d.c, &ms));
+            return ms * 1000.0 / iterations;
+        };
+        elapsed(5);
+        double us = elapsed(20);
+        printf("Trunk MoE n=%d resident=%d %.1f us\n", n, resident, us);
+        return us;
+    };
+    for (int n : {1, B}) {
+        std::vector<float> ref, mixed, all_cold;
+        run(8, d_hot, nullptr, n, ref);
+        // Cold pool stores only ranks [resident, 256), so skip the hot prefix.
+        auto cold = static_cast<uint8_t *>(cold_dev);
+        run(3, d_hot3, cold + 3 * stride, n, mixed);
+        run(0, nullptr, cold, n, all_cold);
+        require(std::memcmp(ref.data(), all_cold.data(), ref.size() * sizeof(float)) == 0,
+                "all-cold trunk MoE differs from hot");
+        require(std::memcmp(ref.data(), mixed.data(), ref.size() * sizeof(float)) == 0,
+                "mixed hot/cold trunk MoE differs from hot");
+        printf("Trunk MoE n=%d hot/cold parity\n", n);
+    }
+    check(d.fn_sync(d.c));
+    (void)hipHostFree(cold_host);
+}
 void memory() {
     long rss = -1, swap = -1, evicted = -1;
     std::string line;
@@ -252,6 +396,8 @@ int main() try {
         throw std::runtime_error(err);
     std::ifstream file(path, std::ios::binary);
     Device d;
+    q8_batch(d);
+    cold_moe(d);
     Vec x(8192);
     std::mt19937 rng(42);
     for (auto &v : x)

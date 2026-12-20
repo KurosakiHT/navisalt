@@ -22,7 +22,9 @@ int navisalt_hip_a2_8l_gemv_async(NavisaltHipA2Ctx *ctx, const void *d_mat, cons
 int navisalt_hip_a2_4l_gemv_async(NavisaltHipA2Ctx *ctx, const void *d_mat, const float *d_x, float *d_y,
                                   int rows, int cols, uint64_t seed, int apply_fwht);
 // k_active 1..256, caller supplies valid zero-based resident pool indices.
-// Matrix and pool bases and strides must be 4-byte aligned. fmt 0 hybrid, 1 all 8L. Null scales mean unity.
+// Matrix and pool bases and strides must be 4-byte aligned; cold routed
+// expert pools must be 16-byte aligned for coalesced mapped-host tile loads.
+// fmt 0 hybrid, 1 all 8L. Null scales mean unity.
 // Qwen4 uses 0x40A3B000 + 16*layer + {2,2,4}.
 int navisalt_hip_a2_moe_topk_async(NavisaltHipA2Ctx *ctx, const float *d_x, const float *d_inv_s_moe,
                                    const float *d_inv_s_dn, const uint8_t *d_exp_pool, size_t exp_stride,
@@ -32,6 +34,11 @@ int navisalt_hip_a2_moe_topk_async(NavisaltHipA2Ctx *ctx, const float *d_x, cons
 // GGML Q8_0 rows of 34-byte blocks per 32 columns.
 int navisalt_hip_a2_q8_0_gemv_async(NavisaltHipA2Ctx *ctx, const void *d_mat, const float *d_x, float *d_y,
                                     int rows, int cols);
+// Fused n-row Q8_0 GEMV. x is [n,cols], y is [n,rows]; each weight row is read once.
+int navisalt_hip_a2_q8_0_gemv_batch_async(NavisaltHipA2Ctx *ctx, const void *d_mat, const float *d_x,
+                                          float *d_y, int rows, int cols, int n);
+// Idle-workspace logits buffer: capacity in floats, [n,rows] contiguous output.
+float *navisalt_hip_a2_batch_scratch(NavisaltHipA2Ctx *ctx, size_t *floats);
 // One async call for cached HC on four RMS-normalized branches [4,2048].
 // A2-8L down/up, Q8_0 injection [4,8192], outputs mixed[2048], inject[4].
 int navisalt_hip_a2_hc_async(NavisaltHipA2Ctx *ctx, const float *d_normalized, const void *d_down,

@@ -277,6 +277,8 @@ struct Qwen4RealRuntime::Impl {
     float *residual, *inj, *projections, *context, *emb;
     std::unique_ptr<Mtp> mtp;
     std::vector<float> staging = std::vector<float>(B * H);
+    float *batch_logits = nullptr;
+    size_t batch_floats = 0;
     bool sparse = false;
     int resident = 0;
     const NavisaltQuantVTable *quant =
@@ -298,6 +300,7 @@ struct Qwen4RealRuntime::Impl {
                 "Expected one PLE at layer one");
         check(navisalt_hip_a2_create(&gpu.ctx));
         gpu.stream = static_cast<hipStream_t>(navisalt_a2_stream(gpu.ctx));
+        batch_logits = navisalt_hip_a2_batch_scratch(gpu.ctx, &batch_floats);
         for (auto &e : gpu.events)
             check(hipEventCreate(&e));
         gpu.x = gpu.alloc<float>(B * D);
@@ -623,15 +626,14 @@ struct Qwen4RealRuntime::Impl {
     }
     std::array<int32_t, B> predict_batch(int n, float temp) {
         std::array<int32_t, B> result{};
-        if (sign || n == 1) {
+        if (sign || n == 1 || size_t(n) * V > batch_floats) {
             for (int i = 0; i < n; i++)
                 result[i] = predict(temp, i, i + 1 == n);
         } else {
             check(navisalt_a2_mix(gpu.ctx, head, residual, gpu.x, nullptr, m.rms_eps, n));
-            for (int i = 0; i < n; i++) {
-                check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, gpu.x + i * D, gpu.y, V, D));
-                check(navisalt_a2_argmax(gpu.ctx, gpu.y, ids + i));
-            }
+            check(navisalt_hip_a2_q8_0_gemv_batch_async(gpu.ctx, lm, gpu.x, batch_logits, V, D, n));
+            for (int i = 0; i < n; i++)
+                check(navisalt_a2_argmax(gpu.ctx, batch_logits + size_t(i) * V, ids + i));
             check(hipEventRecord(gpu.events.back(), gpu.stream));
             check(navisalt_hip_a2_d2h(gpu.ctx, result.data(), ids, n * sizeof(int32_t)));
         }
@@ -658,6 +660,18 @@ struct Qwen4RealRuntime::Impl {
                     token_ids[j] = static_cast<int32_t>(selected[j]);
                 auto dist = spec::build_sampling_distribution(scores.data(), 1024, token_ids.data(),
                                                               temp, cfg.top_k, cfg.top_p);
+                require(!dist.empty(), "Empty sampling distribution");
+                result.push_back(std::move(dist));
+            }
+        } else if (n > 1 && size_t(n) * V <= batch_floats) {
+            check(navisalt_a2_mix(gpu.ctx, head, residual, gpu.x, nullptr, m.rms_eps, n));
+            check(navisalt_hip_a2_q8_0_gemv_batch_async(gpu.ctx, lm, gpu.x, batch_logits, V, D, n));
+            check(hipEventRecord(gpu.events.back(), gpu.stream));
+            for (int i = 0; i < n; i++) {
+                check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), batch_logits + size_t(i) * V,
+                                          V * sizeof(float)));
+                auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
+                                                              cfg.top_k, cfg.top_p);
                 require(!dist.empty(), "Empty sampling distribution");
                 result.push_back(std::move(dist));
             }

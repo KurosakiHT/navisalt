@@ -182,8 +182,11 @@ enum Projection { Dense, Pair, Down };
 template <bool eight, Projection kind, bool routed = false>
 __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size_t stride = 0,
                         const int32_t *ids = nullptr, int gate_bytes = 0, A2Experts e = {}) {
+    constexpr int kTileBytes = eight ? 1568 : 1056;
+    __shared__ __align__(16) uint8_t cold_tile[kTileBytes];
     const int lane = threadIdx.x % 32, r = threadIdx.x / 32 * 4, rb = blockIdx.x;
     int b = blockIdx.y;
+    bool cold = false;
     // Routed tokens have nine contiguous slots. Hybrid layers need a separate
     // 8L shared gate/up grid, but all nine slots use the same 8L down kernel.
     if constexpr (routed && kind == Pair) {
@@ -196,7 +199,8 @@ __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size
             m = e.shared;
             gate_bytes = 401408;
         } else {
-            m = id < e.resident ? e.hot + size_t(id) * stride : e.cold + size_t(id - e.resident) * stride;
+            cold = id >= e.resident;
+            m = cold ? e.cold + size_t(id - e.resident) * stride : e.hot + size_t(id) * stride;
         }
     } else if constexpr (kind != Dense)
         m += size_t(ids[b]) * stride;
@@ -216,7 +220,18 @@ __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size
     }
     float acc[4] = {};
     for (int g = 0; g < ng; g++) {
-        const auto t = m + (size_t(rb) * ng + g) * (eight ? 1568 : 1056);
+        const uint8_t *t = m + (size_t(rb) * ng + g) * kTileBytes;
+        if (cold) {
+            // Cold experts live in mapped host RAM. Fetch each contiguous tile
+            // with full-width coalesced loads instead of scattered lane reads.
+            constexpr int vectors = kTileBytes / 16;
+            auto dst = reinterpret_cast<uint4 *>(cold_tile);
+            auto src = reinterpret_cast<const uint4 *>(t);
+            for (int i = threadIdx.x; i < vectors; i += blockDim.x)
+                dst[i] = src[i];
+            __syncthreads();
+            t = cold_tile;
+        }
         const auto p = t + 32 + lane * 32 + r;
         unsigned lo = *reinterpret_cast<const unsigned *>(p);
         unsigned mid = *reinterpret_cast<const unsigned *>(p + 16);
@@ -232,6 +247,8 @@ __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size
             mid >>= 8;
             hi >>= 8;
         }
+        if (cold)
+            __syncthreads();
     }
 #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -268,6 +285,28 @@ __global__ void q8(const uint8_t *m, const float *x, float *y, int blocks, float
     sum = wave_sum(sum);
     if (!lane)
         y[row] = sum * factor;
+}
+template <int N>
+__global__ void q8_batch(const uint8_t *m, const float *x, float *y, int rows, int blocks) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    size_t row_floats = size_t(blocks) * 32;
+    float sum[N] = {};
+#pragma unroll 4
+    for (int b = 0; b < blocks; b++) {
+        auto p = m + (size_t(row) * blocks + b) * 34;
+        float scale = __half2float(*reinterpret_cast<const __half *>(p));
+        int quant = int8_t(p[2 + lane]);
+        const float *xp = x + 32 * b + lane;
+#pragma unroll
+        for (int r = 0; r < N; r++)
+            sum[r] += scale * quant * xp[r * row_floats];
+    }
+#pragma unroll
+    for (int r = 0; r < N; r++) {
+        float v = wave_sum(sum[r]);
+        if (!lane)
+            y[size_t(r) * rows + row] = v;
+    }
 }
 __global__ void mix(const float *x, const float *g, float *y) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -315,6 +354,33 @@ int navisalt_hip_a2_q8_0_gemv_async(Ctx *c, const void *m, const float *x, float
         return hipErrorInvalidValue;
     q8<<<rows, 32, 0, c->stream>>>(static_cast<const uint8_t *>(m), x, y, cols / 32, 1.f);
     return hipGetLastError();
+}
+int navisalt_hip_a2_q8_0_gemv_batch_async(Ctx *c, const void *m, const float *x, float *y, int rows, int cols,
+                                          int n) {
+    if (!c || !m || !x || !y || rows <= 0 || cols <= 0 || cols % 32 || n < 1 || n > NAVISALT_A2_BATCH)
+        return hipErrorInvalidValue;
+    auto w = static_cast<const uint8_t *>(m);
+    auto s = c->stream;
+    int blocks = cols / 32;
+    auto launch = [&]<int N>() { q8_batch<N><<<rows, 32, 0, s>>>(w, x, y, rows, blocks); };
+    switch (n) {
+#define NAVISALT_Q8_BATCH_CASE(N) case N: launch.template operator()<N>(); break;
+        NAVISALT_Q8_BATCH_CASE(1) NAVISALT_Q8_BATCH_CASE(2) NAVISALT_Q8_BATCH_CASE(3)
+        NAVISALT_Q8_BATCH_CASE(4) NAVISALT_Q8_BATCH_CASE(5) NAVISALT_Q8_BATCH_CASE(6)
+        NAVISALT_Q8_BATCH_CASE(7) NAVISALT_Q8_BATCH_CASE(8) NAVISALT_Q8_BATCH_CASE(9)
+        NAVISALT_Q8_BATCH_CASE(10) NAVISALT_Q8_BATCH_CASE(11) NAVISALT_Q8_BATCH_CASE(12)
+        NAVISALT_Q8_BATCH_CASE(13) NAVISALT_Q8_BATCH_CASE(14) NAVISALT_Q8_BATCH_CASE(15)
+        NAVISALT_Q8_BATCH_CASE(16)
+#undef NAVISALT_Q8_BATCH_CASE
+    }
+    return hipGetLastError();
+}
+float *navisalt_hip_a2_batch_scratch(Ctx *c, size_t *floats) {
+    constexpr size_t capacity =
+        256 * 1024 + 256 * 2048 + NAVISALT_A2_BATCH * 16 * A2Scores + NAVISALT_A2_BATCH * 16 * 256;
+    if (floats)
+        *floats = capacity;
+    return c ? c->w->gu : nullptr;
 }
 int navisalt_hip_a2_hc_async(Ctx *c, const float *x, const void *down, const void *up, const void *inj,
                              float *y, float *inject, uint64_t sd, uint64_t su) {
