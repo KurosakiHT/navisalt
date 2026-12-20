@@ -1393,11 +1393,6 @@ int rdna2_get_caps(void* ctx, NavisaltBackendCaps* out) {
     return 0;
 }
 
-int rdna2_gemv_q8_0(void* /*ctx*/, const void* /*w*/, const float* /*x*/, float* /*y*/, int /*rows*/, int /*cols*/) {
-    // Phase 2 implements tiled DP4A Q8_0/A2-8L/H25 shaders.
-    return -2;
-}
-
 int rdna2_gemv_f32(void* ctx, const float* weights, const float* x, float* y, int rows, int cols) {
     if (!ctx || !weights || !x || !y || rows <= 0 || cols <= 0) return -1;
     auto* c = static_cast<Rdna2Ctx*>(ctx);
@@ -1564,7 +1559,7 @@ const NavisaltBackendVTable kRdna2VTable = {
     rdna2_init,
     rdna2_shutdown,
     rdna2_get_caps,
-    rdna2_gemv_q8_0,
+    nullptr, // gemv_q8_0 is not implemented by this backend
     rdna2_gemv_f32,
     rdna2_dp4a_dot_i8,
     rdna2_transfer_bench

@@ -247,6 +247,47 @@ void sieve(Device &gpu) {
     error({ref[id]}, gpu.get(value, 1), 1e-4f);
     printf("LM sign top-1024 winner %d max_abs_err %.9g\n", id, error(want, gpu.get(scores, K), 1e-4f));
 }
+void sieve_nonfinite(Device &gpu) {
+    constexpr int H = 2048, V = 64, K = 32;
+    auto x = random_vec(H);
+    auto w = pool(size_t(V) * H);
+    for (int r = 0; r < V; ++r) {
+        auto row = w.data() + r * (H / 32);
+        for (int b = 0; b < H / 32; ++b) {
+            row[b].scale = 0x1000;
+            for (int j = 0; j < 32; ++j)
+                row[b].qs[j] = 1;
+        }
+    }
+    auto set_scale = [&](int r, uint16_t scale) {
+        for (int b = 0; b < H / 32; ++b)
+            w[r * (H / 32) + b].scale = scale;
+    };
+    set_scale(0, 0x7e00); // NaN
+    set_scale(1, 0x7c00); // +Inf
+    set_scale(2, 0xfc00); // -Inf
+    auto dw = gpu.put(w);
+    auto sign = gpu.alloc<uint32_t>(V * (H / 32)), ids = gpu.alloc<uint32_t>(K);
+    auto dx = gpu.put(x), scores = gpu.alloc(K), value = gpu.alloc(1);
+    auto best = gpu.alloc<int32_t>(1);
+    CHECK(gpu.lm_head_pack_1bit(gpu.ctx, dw, sign, V, H));
+    CHECK(gpu.lm_head_sieve_q8_0_async(gpu.ctx, dx, sign, dw, ids, scores, best, value, V, H, K));
+    int32_t id = 0;
+    float val = 0.0f;
+    CHECK(gpu.hip_memcpy_d2h(gpu.ctx, &id, best, sizeof(id)));
+    CHECK(gpu.hip_memcpy_d2h(gpu.ctx, &val, value, sizeof(val)));
+    if (id != 3 || !std::isfinite(val))
+        throw std::runtime_error("Non-finite shortlist score won argmax");
+    for (int r = 0; r < V; ++r)
+        set_scale(r, 0x7e00);
+    auto dw_bad = gpu.put(w);
+    CHECK(gpu.lm_head_sieve_q8_0_async(gpu.ctx, dx, sign, dw_bad, ids, scores, best, value, V, H, K));
+    CHECK(gpu.hip_memcpy_d2h(gpu.ctx, &id, best, sizeof(id)));
+    CHECK(gpu.hip_memcpy_d2h(gpu.ctx, &val, value, sizeof(val)));
+    if (id != -1 || !std::isinf(val) || val > 0)
+        throw std::runtime_error("All-non-finite shortlist did not return invalid winner");
+    printf("LM non-finite shortlist rows skipped (best=%d)\n", 3);
+}
 void resident(Device &gpu) {
     constexpr int N = 16, M = 4, D = 128, T = 137, B = 3;
     Vec q = random_vec(B * N * D, 2), ks(T * M), vs(T * M), ref(B * N * D);
@@ -394,6 +435,7 @@ int main() {
             gemm(gpu, 1, 2048, 67, false);
             moe(gpu);
             sieve(gpu);
+            sieve_nonfinite(gpu);
             resident(gpu);
             auto mem = navisalt::probe_process_mem();
             uint64_t evicted = 0;

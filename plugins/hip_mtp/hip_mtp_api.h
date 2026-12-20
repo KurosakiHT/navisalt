@@ -79,7 +79,6 @@ int navisalt_mtp_route(void *stream, const float *router, const float *shexp_gat
 int navisalt_mtp_moe(void *stream, NavisaltMtpWeights w, const float *mixed, const int *ids,
                      const float *weights, float *inter, float *out_tmp, float *hidden, const float *inject,
                      int d);
-int navisalt_mtp_argmax_conf(void *stream, const float *logits, int vocab, NavisaltMtpResult *result);
 int navisalt_mtp_head_pack(void *stream, const void *lm_q8, NavisaltMtpHead *head, int vocab,
                            int dim);
 int navisalt_mtp_head_run(void *stream, const float *x, const void *lm_q8, const NavisaltMtpHead *head,

@@ -460,56 +460,6 @@ __global__ void moe_combine_kernel(const float *out, const float *weights, float
     for (int c = 0; c < 4; c++)
         hidden[c * D + d] += inject[c] * v;
 }
-__global__ void argmax_conf_kernel(const float *logits, int vocab, NavisaltMtpResult *result) {
-    __shared__ float sv[1024];
-    __shared__ int si[1024];
-    __shared__ double sd[1024];
-    __shared__ float peak_s;
-    int t = threadIdx.x;
-    float best = -INFINITY;
-    int id = 0x7fffffff;
-    for (int j = t; j < vocab; j += 1024) {
-        float v = logits[j];
-        if (v > best || (v == best && j < id)) {
-            best = v;
-            id = j;
-        }
-    }
-    sv[t] = best;
-    si[t] = id;
-    __syncthreads();
-    for (int s = 512; s > 0; s >>= 1) {
-        if (t < s) {
-            float ov = sv[t + s];
-            int oi = si[t + s];
-            if (ov > sv[t] || (ov == sv[t] && oi < si[t])) {
-                sv[t] = ov;
-                si[t] = oi;
-            }
-        }
-        __syncthreads();
-    }
-    if (!t) {
-        int tok = isfinite(sv[0]) ? si[0] : -1;
-        result->token = tok;
-        peak_s = tok >= 0 ? sv[0] : 0.f;
-    }
-    __syncthreads();
-    float peak = peak_s;
-    double sum = 0;
-    for (int j = t; j < vocab; j += 1024)
-        sum += (double)expf(logits[j] - peak);
-    sd[t] = sum;
-    __syncthreads();
-    for (int s = 512; s > 0; s >>= 1) {
-        if (t < s)
-            sd[t] += sd[t + s];
-        __syncthreads();
-    }
-    if (!t)
-        result->conf = sd[0] > 0 ? float(1.0 / sd[0]) : 0.f;
-}
-
 float host_half_to_float(uint16_t h) {
     uint32_t sign = uint32_t(h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1Fu;
@@ -934,12 +884,6 @@ int navisalt_mtp_moe(void *stream, NavisaltMtpWeights w, const float *mixed, con
     moe_down_kernel<<<dim3(D, 9), 32, 0, s>>>(w, ids, inter, out_tmp);
     TRY(hipGetLastError());
     moe_combine_kernel<<<D / 256, 256, 0, s>>>(out_tmp, weights, hidden, inject);
-    return hipGetLastError();
-}
-int navisalt_mtp_argmax_conf(void *stream, const float *logits, int vocab, NavisaltMtpResult *result) {
-    if (!stream || !logits || !result || vocab <= 0)
-        return hipErrorInvalidValue;
-    argmax_conf_kernel<<<1, 1024, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, vocab, result);
     return hipGetLastError();
 }
 int navisalt_mtp_head_pack(void *stream, const void *lm_q8, NavisaltMtpHead *h, int vocab, int dim) {

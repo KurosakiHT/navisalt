@@ -368,7 +368,9 @@ __global__ void winner(const unsigned *ids, const float *scores, int *best, floa
     float a = -INFINITY;
     int b = INT_MAX;
     for (int i = t; i < k; i += 256) {
-        float y = isfinite(scores[i]) ? scores[i] : INFINITY;
+        float y = scores[i];
+        if (!isfinite(y))
+            continue;
         if (y > a || (y == a && int(ids[i]) < b)) {
             a = y;
             b = ids[i];
@@ -384,7 +386,7 @@ __global__ void winner(const unsigned *ids, const float *scores, int *best, floa
         }
     }
     if (!t) {
-        *best = id[0];
+        *best = id[0] == INT_MAX ? -1 : id[0];
         *value = v[0];
     }
 }

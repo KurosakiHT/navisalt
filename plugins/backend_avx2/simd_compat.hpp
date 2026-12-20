@@ -7,18 +7,6 @@
 
 namespace navisalt::simd {
 
-// Zen 3 AVX2 emulation of vpdpbusd (u8 * i8 -> i32 accumulation).
-inline __m256i dpbusd_epi32(__m256i acc, __m256i a_u8, __m256i b_i8) {
-#if defined(__AVXVNNI__)
-    return _mm256_dpbusd_epi32(acc, a_u8, b_i8);
-#else
-    const __m256i ones = _mm256_set1_epi16(1);
-    const __m256i prod16 = _mm256_maddubs_epi16(a_u8, b_i8);
-    const __m256i prod32 = _mm256_madd_epi16(prod16, ones);
-    return _mm256_add_epi32(acc, prod32);
-#endif
-}
-
 // Exact signed x signed int8 dot product accumulation (safe even for -128 * -128).
 inline __m256i dp4a_s8s8_epi32(__m256i acc, __m256i a_i8, __m256i b_i8) {
     const __m128i a_lo = _mm256_castsi256_si128(a_i8);
