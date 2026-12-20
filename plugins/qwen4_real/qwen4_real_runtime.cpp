@@ -310,8 +310,9 @@ struct Qwen4RealRuntime::Impl {
         check(navisalt_hip_a2_create(&gpu.ctx));
         gpu.stream = static_cast<hipStream_t>(navisalt_a2_stream(gpu.ctx));
         batch_logits = navisalt_hip_a2_batch_scratch(gpu.ctx, &batch_floats);
-        for (auto &e : gpu.events)
-            check(hipEventCreate(&e));
+        if (cfg.profile)
+            for (auto &e : gpu.events)
+                check(hipEventCreate(&e));
         gpu.x = gpu.alloc<float>(B * D);
         gpu.y = gpu.alloc<float>(V);
         residual = gpu.alloc<float>(B * H);
@@ -573,7 +574,7 @@ struct Qwen4RealRuntime::Impl {
         }
         return limit;
     }
-    void step(const int32_t *history, int pos, int n, bool profile) {
+    void step(const int32_t *history, int pos, int n, bool snapshot, bool profile) {
         auto input = staging.data();
         for (int b = 0; b < n; b++) {
             auto row = m.token_embd.ptr + size_t(history[pos + b]) * (D / 32 * 34);
@@ -589,7 +590,7 @@ struct Qwen4RealRuntime::Impl {
             if (profile)
                 check(hipEventRecord(gpu.events[event++], gpu.stream));
         };
-        if (profile && n > 1)
+        if (snapshot)
             copy_device(saved_ple, ple.history, 9 * H * sizeof(float));
         mark();
         for (int i = 0; i < 40; i++) {
@@ -611,7 +612,7 @@ struct Qwen4RealRuntime::Impl {
                                     l.gpu_scales->inv_s_attn, a2::layer_seed(i, 0), n));
             if (!t.is_full_attn) {
                 auto delta = l.delta;
-                if (!profile || n == 1) {
+                if (!snapshot) {
                     delta.saved_conv = nullptr;
                     delta.saved_state = nullptr;
                 }
@@ -647,22 +648,23 @@ struct Qwen4RealRuntime::Impl {
         }
         stats.lm_head_ms += interval();
     }
-    std::array<int32_t, B> predict_batch(int n, float temp) {
+    std::array<int32_t, B> predict_batch(int n, float temp, bool profile) {
         std::array<int32_t, B> result{};
         if (sign || n == 1 || size_t(n) * V > batch_floats) {
             for (int i = 0; i < n; i++)
-                result[i] = predict(temp, i, i + 1 == n);
+                result[i] = predict(temp, i, profile && i + 1 == n);
         } else {
             check(navisalt_a2_mix(gpu.ctx, head, residual, gpu.x, nullptr, m.rms_eps, n));
             check(navisalt_hip_a2_q8_0_gemv_batch_async(gpu.ctx, lm, gpu.x, batch_logits, V, D, n));
             for (int i = 0; i < n; i++)
                 check(navisalt_a2_argmax(gpu.ctx, batch_logits + size_t(i) * V, ids + i));
-            check(hipEventRecord(gpu.events.back(), gpu.stream));
+            if (profile)
+                check(hipEventRecord(gpu.events.back(), gpu.stream));
             check(navisalt_hip_a2_d2h(gpu.ctx, result.data(), ids, n * sizeof(int32_t)));
         }
         return result;
     }
-    std::vector<spec::SamplingDistribution> predict_distributions(int n, float temp) {
+    std::vector<spec::SamplingDistribution> predict_distributions(int n, float temp, bool profile) {
         std::vector<spec::SamplingDistribution> result;
         result.reserve(static_cast<std::size_t>(n));
         if (sign) {
@@ -676,7 +678,7 @@ struct Qwen4RealRuntime::Impl {
                 check(navisalt_hip_memcpy_d2h(gpu.fused, selected, candidates, sizeof selected));
                 check(navisalt_hip_memcpy_d2h(gpu.fused, scores.data(), gpu.y,
                                               1024 * sizeof(float)));
-                if (i + 1 == n)
+                if (profile && i + 1 == n)
                     check(hipEventRecord(gpu.events.back(), gpu.stream));
                 check(navisalt_hip_a2_sync(gpu.ctx));
                 for (int j = 0; j < 1024; j++)
@@ -689,7 +691,8 @@ struct Qwen4RealRuntime::Impl {
         } else if (n > 1 && size_t(n) * V <= batch_floats) {
             check(navisalt_a2_mix(gpu.ctx, head, residual, gpu.x, nullptr, m.rms_eps, n));
             check(navisalt_hip_a2_q8_0_gemv_batch_async(gpu.ctx, lm, gpu.x, batch_logits, V, D, n));
-            check(hipEventRecord(gpu.events.back(), gpu.stream));
+            if (profile)
+                check(hipEventRecord(gpu.events.back(), gpu.stream));
             for (int i = 0; i < n; i++) {
                 check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), batch_logits + size_t(i) * V,
                                           V * sizeof(float)));
@@ -702,7 +705,7 @@ struct Qwen4RealRuntime::Impl {
             check(navisalt_a2_mix(gpu.ctx, head, residual, gpu.x, nullptr, m.rms_eps, n));
             for (int i = 0; i < n; i++) {
                 check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, gpu.x + i * D, gpu.y, V, D));
-                if (i + 1 == n)
+                if (profile && i + 1 == n)
                     check(hipEventRecord(gpu.events.back(), gpu.stream));
                 check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), gpu.y, V * sizeof(float)));
                 auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
@@ -805,7 +808,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         r.mtp->base = std::max(0, s.prefill_tokens - 64) / 4 * 4;
     for (int i = 0; i < s.prefill_tokens; i += Impl::B) {
         int n = std::min(Impl::B, s.prefill_tokens - i);
-        r.step(tokens.data(), i, n, false);
+        r.step(tokens.data(), i, n, false, false);
         if (r.mtp && i + n > r.mtp->base)
             r.prime_pairs(tokens.data(), i, std::min(n, s.prefill_tokens - i - 1));
     }
@@ -851,14 +854,15 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         int n = draft.count + 1;
         tokens.insert(tokens.end(), draft.tokens, draft.tokens + draft.count);
         auto verify = Clock::now();
-        r.step(tokens.data(), pos, n, true);
+        r.step(tokens.data(), pos, n, n > 1, r.cfg.profile);
         std::array<int32_t, Impl::B> target{};
         std::vector<spec::SamplingDistribution> target_dist;
         if (temp > 0)
-            target_dist = r.predict_distributions(n, temp);
+            target_dist = r.predict_distributions(n, temp, r.cfg.profile);
         else
-            target = r.predict_batch(n, temp);
-        r.timings(s);
+            target = r.predict_batch(n, temp, r.cfg.profile);
+        if (r.cfg.profile)
+            r.timings(s);
         int accepted = 0;
         if (temp > 0) {
             spec::verify_deterministic_batch(draft.tokens, draft.count, target_dist.data(),

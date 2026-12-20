@@ -12,13 +12,15 @@ struct RealRunConfig {
     uint64_t seed = 0;
     bool use_sieve_lm_head = false, no_think = false;
     SpecMode spec_mode = SpecMode::NONE;
+    // Record per-layer HIP timing events for the RealRunStats decode breakdown.
+    bool profile = false;
 };
 struct RealRunStats {
     int prefill_tokens = 0, decode_tokens = 0, vram_experts_per_layer = 0;
     double prefill_ms = 0, prefill_tok_s = 0, decode_ms = 0, decode_tok_s = 0;
     // Accumulated decode times, excluding prefill (which predicts the first token).
     double hc_dn_ms = 0, qsa_ms = 0, ple_ms = 0, moe_ms = 0, lm_head_ms = 0;
-    uint64_t cpu_overflow_hits = 0, vm_rss_kb = 0, vm_swap_kb = 0, amd_evicted_vram_kib = 0;
+    uint64_t vm_rss_kb = 0, vm_swap_kb = 0, amd_evicted_vram_kib = 0;
     uint64_t spec_steps = 0, d1_proposed = 0, d1_accepted = 0, d2_proposed = 0, d2_accepted = 0,
              d3_proposed = 0, d3_accepted = 0, suf_proposed = 0, suf_accepted = 0;
     double mtp_ms = 0, verify_ms = 0, best_tok_s = 0, mean_accept_len = 0;

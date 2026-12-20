@@ -71,6 +71,8 @@ int main(int argc, char **argv) try {
             "Usage: navisalt_run --model DIR (--prompt TEXT | --prompt-file PATH) [--mtp | --sam-only | "
             "--no-spec] [--token-ids FILE] [--gen N] [--temp T] [--top-p P] [--top-k K] [--seed S] "
             "[--raw] [--no-think] [--sieve] [--threads N] [--max-seq N] [--reserve-mib N]");
+    // Benchmark output includes the per-component decode timing breakdown.
+    cfg.profile = true;
     Qwen4RealRuntime rt(cfg);
     RealRunStats s;
     rt.generate(prompt, gen, temp, raw, nullptr, &s, true);
@@ -99,11 +101,11 @@ int main(int argc, char **argv) try {
     fprintf(stderr,
             "prefill   %.3f tok/s (%d tokens, %.3f ms)\ndecode    %.3f tok/s (%d steps, %.3f ms)\n"
             "ms/t      HC+DN %.3f   QSA %.3f   PLE %.3f   MoE %.3f   lm_head %.3f\n"
-            "VRAM experts %d/256 per layer   CPU overflow hits %lu\nVmRSS %lu kB   VmSwap %lu kB   "
+            "VRAM experts %d/256 per layer\nVmRSS %lu kB   VmSwap %lu kB   "
             "amd-evicted-vram %s\n",
             s.prefill_tok_s, s.prefill_tokens, s.prefill_ms, s.decode_tok_s, s.decode_tokens, s.decode_ms,
             s.hc_dn_ms / n, s.qsa_ms / n, s.ple_ms / n, s.moe_ms / n, s.lm_head_ms / n,
-            s.vram_experts_per_layer, s.cpu_overflow_hits, s.vm_rss_kb, s.vm_swap_kb,
+            s.vram_experts_per_layer, s.vm_rss_kb, s.vm_swap_kb,
             s.eviction_readable ? (std::to_string(s.amd_evicted_vram_kib) + " KiB").c_str() : "unavailable");
     return 0;
 } catch (const std::exception &e) {
