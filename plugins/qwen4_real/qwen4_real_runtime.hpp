@@ -18,6 +18,7 @@ struct RealRunConfig {
     bool profile = false;
 };
 struct RealRunStats {
+    int prefix_cached_tokens = 0;
     int prefill_tokens = 0, decode_tokens = 0, vram_experts_per_layer = 0;
     double prefill_ms = 0, prefill_tok_s = 0, decode_ms = 0, decode_tok_s = 0;
     // Accumulated decode times, excluding prefill (which predicts the first token).
