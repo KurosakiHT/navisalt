@@ -1,0 +1,18 @@
+if(NAVISALT_HIPCC)
+    add_library(navisalt_qwen4_engine STATIC qwen4_engine.cpp)
+    target_include_directories(navisalt_qwen4_engine PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(navisalt_qwen4_engine PUBLIC navisalt_core navisalt_model_qwen4
+        navisalt_runtime_moe navisalt_speculation OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+    add_executable(navisalt_bench navisalt_bench.cpp)
+    add_executable(test_qwen4_e2e_bench "${CMAKE_SOURCE_DIR}/tests/test_qwen4_e2e_bench.cpp")
+    foreach(target navisalt_qwen4_engine navisalt_bench test_qwen4_e2e_bench)
+        target_compile_options(${target} PRIVATE ${NAVISALT_CPU_FLAGS})
+        target_compile_definitions(${target} PRIVATE NAVISALT_PLUGIN_DIR="${NAVISALT_PLUGIN_DIR}"
+            NAVISALT_HIP_FUSED_PATH="${NAVISALT_PLUGIN_DIR}/libnavisalt_hip_fused.so")
+        add_dependencies(${target} navisalt_hip_fused navisalt_model_qwen4_hip navisalt_backend_avx2)
+    endforeach()
+    target_link_libraries(navisalt_bench PRIVATE navisalt_qwen4_engine)
+    target_link_libraries(test_qwen4_e2e_bench PRIVATE navisalt_qwen4_engine)
+    set_target_properties(navisalt_bench test_qwen4_e2e_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+    add_test(NAME test_qwen4_e2e_bench COMMAND test_qwen4_e2e_bench)
+endif()
