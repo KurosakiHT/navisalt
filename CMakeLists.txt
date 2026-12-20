@@ -129,6 +129,7 @@ target_link_libraries(test_cli_serve PRIVATE navisalt_core pthread)
 target_compile_definitions(test_cli_serve PRIVATE NAVISALT_BIN="$<TARGET_FILE:navisalt>")
 add_test(NAME test_cli_serve COMMAND test_cli_serve)
 add_subdirectory(plugins/hip_a2)
+add_subdirectory(plugins/hip_mtp)
 add_subdirectory(plugins/qwen4_real)
 
 if(NAVISALT_HIPCC)
