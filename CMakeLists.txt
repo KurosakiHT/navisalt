@@ -96,6 +96,11 @@ target_compile_options(test_gguf_reader PRIVATE ${NAVISALT_CPU_FLAGS})
 target_link_libraries(test_gguf_reader PRIVATE navisalt_core)
 add_test(NAME test_gguf_reader COMMAND test_gguf_reader)
 
+add_executable(test_hardware_profile tests/test_hardware_profile.cpp)
+target_compile_options(test_hardware_profile PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(test_hardware_profile PRIVATE navisalt_core)
+add_test(NAME test_hardware_profile COMMAND test_hardware_profile)
+
 add_executable(test_rdna2_vk_backend tests/test_rdna2_vk_backend.cpp)
 target_compile_options(test_rdna2_vk_backend PRIVATE ${NAVISALT_CPU_FLAGS})
 target_link_libraries(test_rdna2_vk_backend PRIVATE navisalt_core OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
