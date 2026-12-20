@@ -5,70 +5,223 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 
 namespace navisalt {
 
 namespace {
 
+enum class ExtractStatus { missing, ok, invalid };
+
 std::string json_escape(const std::string& s) {
+    static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(s.size() + 8);
     for (char ch : s) {
         switch (ch) {
             case '\\': out += "\\\\"; break;
             case '"': out += "\\\""; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
             case '\n': out += "\\n"; break;
             case '\r': out += "\\r"; break;
             case '\t': out += "\\t"; break;
-            default: out.push_back(ch); break;
+            default: {
+                const auto uc = static_cast<unsigned char>(ch);
+                if (uc < 0x20) {
+                    out += "\\u00";
+                    out.push_back(kHex[uc >> 4]);
+                    out.push_back(kHex[uc & 0x0f]);
+                } else {
+                    out.push_back(ch);
+                }
+                break;
+            }
         }
     }
     return out;
 }
 
-bool extract_json_string(const std::string& json, const std::string& key, std::string* out) {
+ExtractStatus locate_json_value(const std::string& json, const std::string& key, size_t* out,
+                                std::string* err) {
     const std::string pat = "\"" + key + "\"";
     size_t p = json.find(pat);
-    if (p == std::string::npos) return false;
+    if (p == std::string::npos) return ExtractStatus::missing;
     p = json.find(':', p + pat.size());
-    if (p == std::string::npos) return false;
-    p = json.find('"', p + 1);
-    if (p == std::string::npos) return false;
-    ++p;
-    std::string val;
-    while (p < json.size() && json[p] != '"') {
-        if (json[p] == '\\' && p + 1 < json.size()) {
-            ++p;
-            val.push_back(json[p]);
-        } else {
-            val.push_back(json[p]);
-        }
-        ++p;
+    if (p == std::string::npos) {
+        if (err) *err = "missing ':' after JSON key \"" + key + "\"";
+        return ExtractStatus::invalid;
     }
-    if (p >= json.size()) return false;
-    *out = std::move(val);
+    ++p;
+    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+    if (p >= json.size()) {
+        if (err) *err = "missing JSON value for key \"" + key + "\"";
+        return ExtractStatus::invalid;
+    }
+    *out = p;
+    return ExtractStatus::ok;
+}
+
+bool parse_hex4(const std::string& s, size_t pos, uint32_t* out) {
+    if (pos + 4 > s.size()) return false;
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        const char c = s[pos + i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') {
+            v |= static_cast<uint32_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            v |= static_cast<uint32_t>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            v |= static_cast<uint32_t>(c - 'A' + 10);
+        } else {
+            return false;
+        }
+    }
+    *out = v;
     return true;
 }
 
-bool extract_json_raw(const std::string& json, const std::string& key, std::string* out) {
-    const std::string pat = "\"" + key + "\"";
-    size_t p = json.find(pat);
-    if (p == std::string::npos) return false;
-    p = json.find(':', p + pat.size());
-    if (p == std::string::npos) return false;
+void append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7f) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7ff) {
+        out.push_back(static_cast<char>(0xc0 | (cp >> 6)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else if (cp <= 0xffff) {
+        out.push_back(static_cast<char>(0xe0 | (cp >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    } else {
+        out.push_back(static_cast<char>(0xf0 | (cp >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3f)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3f)));
+    }
+}
+
+ExtractStatus extract_json_string(const std::string& json, const std::string& key, std::string* out,
+                                  std::string* err) {
+    size_t p = 0;
+    const ExtractStatus located = locate_json_value(json, key, &p, err);
+    if (located != ExtractStatus::ok) return located;
+    const auto bad = [&](const char* reason) {
+        if (err) *err = "invalid JSON string for key \"" + key + "\": " + reason;
+        return ExtractStatus::invalid;
+    };
+    if (json[p] != '"') return bad("expected string");
     ++p;
-    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
-    size_t start = p;
+    std::string val;
+    while (p < json.size()) {
+        const auto c = static_cast<unsigned char>(json[p]);
+        if (c == '"') {
+            ++p;
+            *out = std::move(val);
+            return ExtractStatus::ok;
+        }
+        if (c == '\\') {
+            ++p;
+            if (p >= json.size()) return bad("incomplete escape");
+            const char esc = json[p++];
+            switch (esc) {
+                case '\\': val.push_back('\\'); break;
+                case '"': val.push_back('"'); break;
+                case '/': val.push_back('/'); break;
+                case 'b': val.push_back('\b'); break;
+                case 'f': val.push_back('\f'); break;
+                case 'n': val.push_back('\n'); break;
+                case 'r': val.push_back('\r'); break;
+                case 't': val.push_back('\t'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!parse_hex4(json, p, &cp)) return bad("invalid \\u escape");
+                    p += 4;
+                    if (cp >= 0xd800 && cp <= 0xdbff) {
+                        if (p + 2 > json.size() || json[p] != '\\' || json[p + 1] != 'u') {
+                            return bad("incomplete surrogate pair");
+                        }
+                        p += 2;
+                        uint32_t lo = 0;
+                        if (!parse_hex4(json, p, &lo)) return bad("invalid low surrogate");
+                        p += 4;
+                        if (lo < 0xdc00 || lo > 0xdfff) return bad("invalid low surrogate");
+                        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                        return bad("unexpected low surrogate");
+                    }
+                    append_utf8(val, cp);
+                    break;
+                }
+                default: return bad("unknown escape");
+            }
+            continue;
+        }
+        if (c < 0x20) return bad("unescaped control character");
+        val.push_back(static_cast<char>(c));
+        ++p;
+    }
+    return bad("unterminated string");
+}
+
+ExtractStatus extract_json_raw(const std::string& json, const std::string& key, std::string* out,
+                               std::string* err) {
+    size_t p = 0;
+    const ExtractStatus located = locate_json_value(json, key, &p, err);
+    if (located != ExtractStatus::ok) return located;
+    const size_t start = p;
     while (p < json.size() && json[p] != ',' && json[p] != '}' &&
            !std::isspace(static_cast<unsigned char>(json[p]))) {
         ++p;
     }
-    if (p == start) return false;
+    if (p == start) {
+        if (err) *err = "empty JSON value for key \"" + key + "\"";
+        return ExtractStatus::invalid;
+    }
     *out = json.substr(start, p - start);
+    return ExtractStatus::ok;
+}
+
+bool parse_uint_value(const std::string& raw, uint64_t max_value, uint64_t* out,
+                      const std::string& key, std::string* err) {
+    if (raw.empty()) {
+        if (err) *err = "empty unsigned integer for JSON key \"" + key + "\"";
+        return false;
+    }
+    uint64_t v = 0;
+    const auto res = std::from_chars(raw.data(), raw.data() + raw.size(), v, 10);
+    if (res.ec != std::errc{} || res.ptr != raw.data() + raw.size()) {
+        if (err) *err = "invalid unsigned integer for JSON key \"" + key + "\"";
+        return false;
+    }
+    if (v > max_value) {
+        if (err) *err = "integer out of range for JSON key \"" + key + "\"";
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+bool parse_double_value(const std::string& raw, double* out, const std::string& key,
+                        std::string* err) {
+    if (raw.empty()) {
+        if (err) *err = "empty number for JSON key \"" + key + "\"";
+        return false;
+    }
+    double v = 0.0;
+    const auto res = std::from_chars(raw.data(), raw.data() + raw.size(), v,
+                                     std::chars_format::general);
+    if (res.ec != std::errc{} || res.ptr != raw.data() + raw.size() || !std::isfinite(v)) {
+        if (err) *err = "invalid finite number for JSON key \"" + key + "\"";
+        return false;
+    }
+    *out = v;
     return true;
 }
 
@@ -136,31 +289,79 @@ bool HardwareProfile::from_json(const std::string& json, HardwareProfile* out, s
         if (err) *err = "null output HardwareProfile";
         return false;
     }
-    HardwareProfile p;
-    std::string raw;
-    extract_json_string(json, "cpu_model", &p.cpu_model);
-    if (extract_json_raw(json, "cpu_threads", &raw)) p.cpu_threads = static_cast<uint32_t>(std::stoul(raw));
-    if (extract_json_raw(json, "dram_read_gbps", &raw)) p.dram_read_gbps = std::stod(raw);
-    if (extract_json_raw(json, "gpu_enabled", &raw)) p.gpu_enabled = (raw == "true");
-    extract_json_string(json, "gpu_backend", &p.gpu_backend);
-    extract_json_string(json, "gpu_name", &p.gpu_name);
-    if (extract_json_raw(json, "gpu_vendor_id", &raw)) p.gpu_vendor_id = static_cast<uint32_t>(std::stoul(raw));
-    if (extract_json_raw(json, "vram_total_bytes", &raw)) p.vram_total_bytes = std::stoull(raw);
-    if (extract_json_raw(json, "vram_reserve_mib", &raw)) p.vram_reserve_mib = std::stoull(raw);
-    if (extract_json_raw(json, "max_storage_buffer_range", &raw)) p.max_storage_buffer_range = std::stoull(raw);
-    if (extract_json_raw(json, "pcie_h2d_gbps", &raw)) p.pcie_h2d_gbps = std::stod(raw);
-    if (extract_json_raw(json, "pcie_d2h_gbps", &raw)) p.pcie_d2h_gbps = std::stod(raw);
-    extract_json_string(json, "model_dir", &p.model_dir);
-    if (extract_json_raw(json, "total_experts", &raw)) p.total_experts = std::stoull(raw);
-    if (extract_json_raw(json, "estimated_expert_bytes", &raw)) p.estimated_expert_bytes = std::stoull(raw);
-    if (extract_json_raw(json, "dense_overhead_bytes", &raw)) p.dense_overhead_bytes = std::stoull(raw);
-    if (extract_json_raw(json, "max_vram_experts", &raw)) p.max_vram_experts = std::stoull(raw);
-    if (extract_json_raw(json, "cpu_overflow_experts", &raw)) p.cpu_overflow_experts = std::stoull(raw);
-    if (extract_json_raw(json, "prefill_chunk_tokens", &raw)) p.prefill_chunk_tokens = static_cast<uint32_t>(std::stoul(raw));
-    if (extract_json_raw(json, "vm_rss_kb", &raw)) p.vm_rss_kb = std::stoull(raw);
-    if (extract_json_raw(json, "vm_swap_kb", &raw)) p.vm_swap_kb = std::stoull(raw);
-    *out = std::move(p);
-    return true;
+    try {
+        HardwareProfile p;
+        const auto parse_string_field = [&](const char* key, std::string* dst) {
+            return extract_json_string(json, key, dst, err) != ExtractStatus::invalid;
+        };
+        const auto parse_u32_field = [&](const char* key, uint32_t* dst) {
+            std::string raw;
+            const ExtractStatus st = extract_json_raw(json, key, &raw, err);
+            if (st == ExtractStatus::missing) return true;
+            if (st == ExtractStatus::invalid) return false;
+            uint64_t v = 0;
+            if (!parse_uint_value(raw, std::numeric_limits<uint32_t>::max(), &v, key, err)) {
+                return false;
+            }
+            *dst = static_cast<uint32_t>(v);
+            return true;
+        };
+        const auto parse_u64_field = [&](const char* key, uint64_t* dst) {
+            std::string raw;
+            const ExtractStatus st = extract_json_raw(json, key, &raw, err);
+            if (st == ExtractStatus::missing) return true;
+            if (st == ExtractStatus::invalid) return false;
+            return parse_uint_value(raw, std::numeric_limits<uint64_t>::max(), dst, key, err);
+        };
+        const auto parse_double_field = [&](const char* key, double* dst) {
+            std::string raw;
+            const ExtractStatus st = extract_json_raw(json, key, &raw, err);
+            if (st == ExtractStatus::missing) return true;
+            if (st == ExtractStatus::invalid) return false;
+            return parse_double_value(raw, dst, key, err);
+        };
+        const auto parse_bool_field = [&](const char* key, bool* dst) {
+            std::string raw;
+            const ExtractStatus st = extract_json_raw(json, key, &raw, err);
+            if (st == ExtractStatus::missing) return true;
+            if (st == ExtractStatus::invalid) return false;
+            if (raw != "true" && raw != "false") {
+                if (err) *err = "invalid boolean for JSON key \"" + std::string(key) + "\"";
+                return false;
+            }
+            *dst = (raw == "true");
+            return true;
+        };
+
+        if (!parse_string_field("cpu_model", &p.cpu_model) ||
+            !parse_u32_field("cpu_threads", &p.cpu_threads) ||
+            !parse_double_field("dram_read_gbps", &p.dram_read_gbps) ||
+            !parse_bool_field("gpu_enabled", &p.gpu_enabled) ||
+            !parse_string_field("gpu_backend", &p.gpu_backend) ||
+            !parse_string_field("gpu_name", &p.gpu_name) ||
+            !parse_u32_field("gpu_vendor_id", &p.gpu_vendor_id) ||
+            !parse_u64_field("vram_total_bytes", &p.vram_total_bytes) ||
+            !parse_u64_field("vram_reserve_mib", &p.vram_reserve_mib) ||
+            !parse_u64_field("max_storage_buffer_range", &p.max_storage_buffer_range) ||
+            !parse_double_field("pcie_h2d_gbps", &p.pcie_h2d_gbps) ||
+            !parse_double_field("pcie_d2h_gbps", &p.pcie_d2h_gbps) ||
+            !parse_string_field("model_dir", &p.model_dir) ||
+            !parse_u64_field("total_experts", &p.total_experts) ||
+            !parse_u64_field("estimated_expert_bytes", &p.estimated_expert_bytes) ||
+            !parse_u64_field("dense_overhead_bytes", &p.dense_overhead_bytes) ||
+            !parse_u64_field("max_vram_experts", &p.max_vram_experts) ||
+            !parse_u64_field("cpu_overflow_experts", &p.cpu_overflow_experts) ||
+            !parse_u32_field("prefill_chunk_tokens", &p.prefill_chunk_tokens) ||
+            !parse_u64_field("vm_rss_kb", &p.vm_rss_kb) ||
+            !parse_u64_field("vm_swap_kb", &p.vm_swap_kb)) {
+            return false;
+        }
+        *out = std::move(p);
+        return true;
+    } catch (const std::exception& e) {
+        if (err) *err = std::string("HardwareProfile JSON parse failed: ") + e.what();
+        return false;
+    }
 }
 
 HardwareProfile run_calibration(const PluginRegistry& registry,
