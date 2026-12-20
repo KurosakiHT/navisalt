@@ -378,6 +378,10 @@ bool validate_serve_preset(const ServePreset& preset, std::string* err) {
         set_err(err, "max_seq must be >= 1");
         return false;
     }
+    if (preset.max_tokens < 1 || preset.max_tokens > preset.max_seq) {
+        set_err(err, "max_tokens must be in 1..max_seq");
+        return false;
+    }
     if (preset.reserve_mib < 0) {
         set_err(err, "reserve_mib must be >= 0");
         return false;
@@ -429,6 +433,7 @@ bool save_serve_preset(const std::string& path, const ServePreset& preset, std::
         << "top_p = " << fmt_float(preset.top_p) << "\n"
         << "top_k = " << preset.top_k << "\n"
         << "max_seq = " << preset.max_seq << "\n"
+        << "max_tokens = " << preset.max_tokens << "\n"
         << "reserve_mib = " << preset.reserve_mib << "\n"
         << "threads = " << preset.threads << "\n"
         << "no_think = " << (preset.no_think ? "true" : "false") << "\n"
@@ -459,6 +464,7 @@ bool load_serve_preset(const std::string& path, ServePreset& out, std::string* e
     }
     ServePreset parsed;
     parsed.name = target.stem().string();
+    bool saw_max_tokens = false;
     std::string line;
     int lineno = 0;
     while (std::getline(in, line)) {
@@ -498,6 +504,11 @@ bool load_serve_preset(const std::string& path, ServePreset& out, std::string* e
             if (!parse_toml_i64(val, 1, std::numeric_limits<int>::max(), i64, err, lineno, key))
                 return false;
             parsed.max_seq = static_cast<int>(i64);
+        } else if (key == "max_tokens") {
+            if (!parse_toml_i64(val, 1, std::numeric_limits<int>::max(), i64, err, lineno, key))
+                return false;
+            parsed.max_tokens = static_cast<int>(i64);
+            saw_max_tokens = true;
         } else if (key == "reserve_mib") {
             if (!parse_toml_i64(val, 0, std::numeric_limits<int>::max(), i64, err, lineno, key))
                 return false;
@@ -526,6 +537,9 @@ bool load_serve_preset(const std::string& path, ServePreset& out, std::string* e
             return false;
         }
     }
+    if (!saw_max_tokens) {
+        parsed.max_tokens = std::min(2048, parsed.max_seq);
+    }
     ensure_preset_api_key(parsed);
     if (!validate_serve_preset(parsed, err)) return false;
     out = std::move(parsed);
@@ -546,6 +560,7 @@ std::string format_serve_command(const ServePreset& preset, const std::string& p
         << " --top-p " << fmt_float(preset.top_p)
         << " --top-k " << preset.top_k
         << " --max-seq " << preset.max_seq
+        << " --max-tokens " << preset.max_tokens
         << " --reserve-mib " << preset.reserve_mib
         << " --threads " << preset.threads
         << " --max-slots " << preset.max_slots

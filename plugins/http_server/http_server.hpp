@@ -21,6 +21,7 @@ struct ChatRequest {
     std::string prompt;
     int max_tokens = 256;
     float temperature = 0.0f;
+    std::string reasoning_effort;
     bool stream = false;
     ApiStyle api_style = OPENAI;
 };
@@ -52,7 +53,8 @@ class HttpServer {
 public:
     HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
                std::string api_key = "", int max_tokens_limit = 2048,
-               float default_temp = 0.0f, float default_top_p = 0.95f, int default_top_k = 20);
+               float default_temp = 0.0f, float default_top_p = 0.95f, int default_top_k = 20,
+               int default_max_tokens = 0, bool default_no_think = false);
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;
@@ -96,9 +98,11 @@ private:
     GenerateFn gen_fn_;
     std::string api_key_;
     int max_tokens_limit_ = 2048;
+    int default_max_tokens_ = 256;
     float default_temp_ = 0.0f;
     float default_top_p_ = 0.95f;
     int default_top_k_ = 20;
+    bool default_no_think_ = false;
 
     std::atomic<bool> running_{false};
     int listen_fd_ = -1;

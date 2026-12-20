@@ -49,6 +49,7 @@ enum FieldId {
     F_TOP_P,
     F_TOP_K,
     F_MAX_SEQ,
+    F_MAX_TOKENS,
     F_HOST,
     F_PORT,
     F_RESERVE_MIB,
@@ -213,7 +214,8 @@ std::string field_label(int id) {
         case F_TEMP: return "Temperature";
         case F_TOP_P: return "Top-P";
         case F_TOP_K: return "Top-K";
-        case F_MAX_SEQ: return "Context (max_seq)";
+        case F_MAX_SEQ: return "Input Context (max_seq)";
+        case F_MAX_TOKENS: return "Output Limit (max_tokens)";
         case F_HOST: return "Bind Host";
         case F_PORT: return "Bind Port";
         case F_RESERVE_MIB: return "VRAM Reserve (MiB)";
@@ -237,6 +239,7 @@ std::string field_value(const ServePreset& p, int id) {
         case F_TOP_P: return fmt_float2(p.top_p);
         case F_TOP_K: return std::to_string(p.top_k);
         case F_MAX_SEQ: return std::to_string(p.max_seq);
+        case F_MAX_TOKENS: return std::to_string(p.max_tokens);
         case F_HOST: return p.host;
         case F_PORT: return std::to_string(p.port);
         case F_RESERVE_MIB: return std::to_string(p.reserve_mib);
@@ -259,7 +262,8 @@ std::string field_hint(int id) {
         case F_TEMP: return "Left/Right/Space: cycle 0.00..1.20  |  Enter: custom (0.0..2.0)";
         case F_TOP_P: return "Left/Right/Space: cycle 0.50..1.00  |  Enter: custom (0.01..1.00)";
         case F_TOP_K: return "Left/Right/Space: cycle 0..100  |  Enter: custom (>= 0)";
-        case F_MAX_SEQ: return "Left/Right: cycle 2048..65536  |  Enter: custom integer";
+        case F_MAX_SEQ: return "Left/Right: cycle 2048..262144  |  Enter: custom integer";
+        case F_MAX_TOKENS: return "Left/Right: cycle 256..32768  |  Enter: custom (1..max_seq)";
         case F_HOST: return "Enter: edit bind IP (non-loopback auto-generates API key)";
         case F_PORT: return "Left/Right: -1/+1  |  Enter: custom port (0..65535)";
         case F_RESERVE_MIB: return "Left/Right: cycle 256..2048  |  Enter: custom MiB";
@@ -464,7 +468,8 @@ void cycle_field(ServePreset& p, int id, int dir, const std::vector<std::string>
     static const std::vector<float> kTemps = {0.0f, 0.2f, 0.4f, 0.6f, 0.7f, 0.8f, 1.0f, 1.2f};
     static const std::vector<float> kTopPs = {0.50f, 0.70f, 0.80f, 0.90f, 0.95f, 1.00f};
     static const std::vector<int> kTopKs = {0, 10, 20, 40, 50, 80, 100};
-    static const std::vector<int> kContexts = {2048, 4096, 8192, 16384, 32768, 65536};
+    static const std::vector<int> kContexts = {2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144};
+    static const std::vector<int> kMaxTokens = {256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
     static const std::vector<int> kReserves = {256, 512, 768, 1024, 2048};
 
     switch (id) {
@@ -506,7 +511,17 @@ void cycle_field(ServePreset& p, int id, int dir, const std::vector<std::string>
             break;
         case F_MAX_SEQ:
             p.max_seq = cycle_int(kContexts, p.max_seq, dir);
+            if (p.max_tokens > p.max_seq) p.max_tokens = p.max_seq;
             break;
+        case F_MAX_TOKENS: {
+            std::vector<int> choices;
+            for (int v : kMaxTokens) {
+                if (v <= p.max_seq) choices.push_back(v);
+            }
+            if (choices.empty()) choices.push_back(p.max_seq);
+            p.max_tokens = cycle_int(choices, p.max_tokens, dir);
+            break;
+        }
         case F_PORT:
             p.port = std::clamp(p.port + dir, 0, 65535);
             break;
@@ -614,9 +629,24 @@ void apply_field_value(ServePreset& p, int id, const std::string& input,
         case F_MAX_SEQ:
             if (parse_int_range(input, 1, std::numeric_limits<int>::max(), ival)) {
                 p.max_seq = ival;
-                status = "Context updated";
+                if (p.max_tokens > p.max_seq) {
+                    p.max_tokens = p.max_seq;
+                    status = "Input context updated (max_tokens clamped to " +
+                             std::to_string(p.max_tokens) + ")";
+                } else {
+                    status = "Input context updated";
+                }
             } else {
                 status = "Invalid max_seq (expected >= 1)";
+                status_err = true;
+            }
+            break;
+        case F_MAX_TOKENS:
+            if (parse_int_range(input, 1, p.max_seq, ival)) {
+                p.max_tokens = ival;
+                status = "Output limit updated";
+            } else {
+                status = "Invalid max_tokens (expected 1.." + std::to_string(p.max_seq) + ")";
                 status_err = true;
             }
             break;
@@ -950,6 +980,7 @@ void draw_home_preview(const std::vector<PresetEntry>& entries, int sel, int top
             "Sampling: temp=" + fmt_float2(p.temp) + "  top_p=" + fmt_float2(p.top_p) +
                 "  top_k=" + std::to_string(p.top_k),
             "Context:  " + std::to_string(p.max_seq),
+            "Output:   " + std::to_string(p.max_tokens),
             "Bind:     " + p.host + ":" + std::to_string(p.port),
             "VRAM res: " + std::to_string(p.reserve_mib) + " MiB",
             "Threads:  " + std::to_string(p.threads),

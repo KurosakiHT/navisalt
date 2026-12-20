@@ -777,18 +777,23 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
 }
 void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp, bool raw, std::string *out,
                                 RealRunStats *stats, bool stream,
-                                const std::function<bool(const std::string &)> &on_piece) {
+                                const std::function<bool(const std::string &)> &on_piece,
+                                int no_think_override) {
     auto &r = *impl;
     require(count > 0 && temp >= 0 && std::isfinite(temp), "Invalid generation parameters");
     require(r.cfg.top_p >= 0.f && r.cfg.top_p <= 1.f && r.cfg.top_k >= 0, "Invalid top_p/top_k");
     if (r.cfg.seed != 0)
         r.rng.seed(r.cfg.seed);
+    const bool eff_no_think = (no_think_override < 0) ? r.cfg.no_think : (no_think_override != 0);
     auto tokens =
         r.tokenizer.encode(raw ? prompt
                                : "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n" +
-                                     (r.cfg.no_think ? "<think>\n\n</think>\n\n" : "<think>"));
-    require(!tokens.empty() && tokens.size() + count - 1 <= size_t(r.cfg.max_seq),
-            "Empty input or sequence exceeds max_seq");
+                                     (eff_no_think ? "<think>\n\n</think>\n\n" : "<think>"));
+    require(!tokens.empty(), "Empty input");
+    require(tokens.size() <= size_t(r.cfg.max_seq), "Prompt exceeds max_seq");
+    const size_t avail = size_t(r.cfg.max_seq) - tokens.size() + 1;
+    if (size_t(count) > avail)
+        count = int(avail);
     if (out)
         out->clear();
     int end = r.tokenizer.token_to_id.at("<|im_end|>"), eot = r.tokenizer.token_to_id.at("<|endoftext|>");

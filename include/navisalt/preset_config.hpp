@@ -17,6 +17,7 @@ struct ServePreset {
     float top_p = 0.95f;
     int top_k = 20;
     int max_seq = 2048;
+    int max_tokens = 2048;
     int reserve_mib = 512;
     int threads = 6;
     bool no_think = false;

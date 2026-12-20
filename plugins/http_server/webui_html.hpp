@@ -27,10 +27,10 @@ inline constexpr const char* kWebUiHtml = R"HTML(<!doctype html>
 }
 *,*::before,*::after{box-sizing:border-box}
 html,body{height:100%;margin:0;background:var(--basalt);color:var(--salt);font:15px/1.62 var(--sans);-webkit-font-smoothing:antialiased}
-button,input,textarea{font:inherit;color:inherit}
+button,input,select,textarea{font:inherit;color:inherit}
 :focus-visible{outline:2px solid var(--cobalt);outline-offset:2px}
-.shell{display:grid;grid-template-columns:256px minmax(0,1fr);height:100%;overflow:hidden}
-.rail{background:var(--slate);border-right:1px solid var(--line);display:flex;flex-direction:column;overflow-y:auto;padding:18px 16px;gap:0}
+.shell{display:grid;grid-template-columns:256px minmax(0,1fr);height:100vh;height:100dvh;overflow:hidden}
+.rail{background:var(--slate);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0;overflow-y:auto;padding:18px 16px;gap:0}
 .rail-sec{padding:14px 0;border-bottom:1px solid var(--line)}
 .rail-sec:first-child{padding-top:0}
 .rail-sec:last-child{border-bottom:0;margin-top:auto;padding-bottom:0}
@@ -51,7 +51,7 @@ button,input,textarea{font:inherit;color:inherit}
 .field{display:flex;flex-direction:column;gap:5px;margin-bottom:11px;font-size:13px;color:var(--mist)}
 .field:last-child{margin-bottom:0}
 .field-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.field input[type="number"],.field input[type="password"],.field textarea{width:100%;background:var(--basalt);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-size:13.5px;color:var(--salt)}
+.field input[type="number"],.field input[type="password"],.field select,.field textarea{width:100%;background:var(--basalt);border:1px solid var(--line);border-radius:6px;padding:6px 9px;font-size:13.5px;color:var(--salt)}
 .field input[type="number"]{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .field textarea{resize:vertical;min-height:64px;line-height:1.45}
 .check-row{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--salt);cursor:pointer;margin-top:4px}
@@ -64,10 +64,22 @@ button,input,textarea{font:inherit;color:inherit}
 .btn-send:hover{filter:brightness(1.06)}
 .btn-stop{background:var(--rust);border-color:var(--rust);color:#1B0B0D;font-weight:600;padding:9px 18px}
 .btn-close{display:none;padding:3px 9px;font-size:12.5px}
-.main{display:flex;flex-direction:column;min-width:0;height:100%;position:relative}
+.chats-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.chats-head .sec-title{margin:0}
+.btn-new{padding:3px 9px;font-size:12.5px}
+.chat-list{display:flex;flex-direction:column;gap:4px;max-height:180px;overflow-y:auto}
+.chat-item{display:flex;align-items:center;gap:4px;border-left:2px solid transparent;border-radius:0 5px 5px 0;padding:1px 2px 1px 6px}
+.chat-item.active{background:var(--basalt);border-left-color:var(--cobalt)}
+.chat-item:hover{background:var(--basalt)}
+.chat-sel{flex:1;min-width:0;text-align:left;background:transparent;border:0;padding:5px 2px;font-size:13px;color:var(--salt);cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-item:not(.active) .chat-sel{color:var(--mist)}
+.chat-item:not(.active):hover .chat-sel{color:var(--salt)}
+.chat-del{flex:none;background:transparent;border:0;color:var(--mist);cursor:pointer;padding:2px 6px;font-size:14px;line-height:1;border-radius:4px}
+.chat-del:hover{color:var(--rust)}
+.main{display:flex;flex-direction:column;min-width:0;min-height:0;height:100%;overflow:hidden;position:relative}
 .topbar{display:none;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:var(--slate);border-bottom:1px solid var(--line)}
 .scrim{display:none;position:fixed;inset:0;background:rgba(9,12,16,.62);z-index:20}
-.stream-pane{flex:1;overflow-y:auto;padding:32px 24px 18px}
+.stream-pane{flex:1;min-height:0;overflow-y:auto;padding:32px 24px 18px}
 .measure{max-width:72ch;margin:0 auto;display:flex;flex-direction:column;gap:24px}
 .empty{padding:8vh 0 2vh}
 .empty h1{margin:0 0 8px;font-size:26px;font-weight:600;letter-spacing:-0.02em;line-height:1.25}
@@ -101,6 +113,8 @@ details.think[open] summary::before{content:'- '}
 .composer:focus-within{border-color:var(--cobalt)}
 .composer textarea{flex:1;background:transparent;border:0;resize:none;min-height:42px;max-height:190px;padding:4px 0;line-height:1.5;outline:none}
 .composer textarea::placeholder{color:var(--mist)}
+.effort-sel{background:var(--basalt);border:1px solid var(--line);border-radius:6px;padding:8px 8px;font-size:13px;color:var(--mist);cursor:pointer;flex:none}
+.effort-sel:hover{border-color:var(--mist);color:var(--salt)}
 @media(max-width:819px){
   .shell{grid-template-columns:1fr}
   .topbar{display:flex}
@@ -128,6 +142,13 @@ details.think[open] summary::before{content:'- '}
       <div id="modelName" class="model-name">Connecting to server...</div>
     </div>
     <div class="rail-sec">
+      <div class="chats-head">
+        <h2 class="sec-title">Chats</h2>
+        <button id="newBtn" class="btn btn-new" type="button">+ New chat</button>
+      </div>
+      <div id="chatList" class="chat-list" role="list" aria-label="Chat sessions"></div>
+    </div>
+    <div class="rail-sec">
       <h2 class="sec-title">Memory</h2>
       <div class="stat-row"><span class="stat-k">RSS</span><span id="statRss" class="stat-v">-</span></div>
       <div class="stat-row"><span class="stat-k">Swap</span><span id="statSwap" class="stat-v">-</span></div>
@@ -137,10 +158,11 @@ details.think[open] summary::before{content:'- '}
       <h2 class="sec-title">Sampling</h2>
       <div class="field-row">
         <label class="field">Temperature<input id="temp" type="number" step="0.05" min="0" max="2" value="0.70"></label>
-        <label class="field">Max tokens<input id="maxTok" type="number" min="1" max="32768" value="512"></label>
+        <label class="field">Max tokens<input id="maxTok" type="number" min="1" max="65536" value="2048"></label>
       </div>
       <label class="check-row"><input id="stream" type="checkbox" checked>Stream responses</label>
       <div class="server-ro">
+        <div class="stat-row"><span class="stat-k">Server max_seq</span><span id="statMaxSeq" class="stat-v">-</span></div>
         <div class="stat-row"><span class="stat-k">Server top_p</span><span id="statTopP" class="stat-v">-</span></div>
         <div class="stat-row"><span class="stat-k">Server top_k</span><span id="statTopK" class="stat-v">-</span></div>
       </div>
@@ -148,9 +170,6 @@ details.think[open] summary::before{content:'- '}
     <div class="rail-sec">
       <label class="field">System prompt<textarea id="sysPrompt" placeholder="Optional instructions for every turn"></textarea></label>
       <label class="field">API key<input id="apiKey" type="password" placeholder="Required only if server sets one" autocomplete="off"></label>
-    </div>
-    <div class="rail-sec">
-      <button id="newBtn" class="btn btn-full" type="button">New chat</button>
     </div>
   </aside>
   <div id="scrim" class="scrim"></div>
@@ -165,6 +184,12 @@ details.think[open] summary::before{content:'- '}
     <div class="composer-bar">
       <div class="composer">
         <textarea id="input" rows="1" placeholder="Write a message (Enter sends, Shift+Enter adds a newline)" aria-label="Message"></textarea>
+        <select id="effort" class="effort-sel" aria-label="Reasoning effort" title="Reasoning effort">
+          <option value="off">Off</option>
+          <option value="low">Low</option>
+          <option value="medium" selected>Medium</option>
+          <option value="high">High</option>
+        </select>
         <button id="sendBtn" class="btn btn-send" type="button">Send</button>
       </div>
     </div>
@@ -172,13 +197,93 @@ details.think[open] summary::before{content:'- '}
 </div>
 <script>
 const $ = id => document.getElementById(id);
-const rail = $('rail'), scrim = $('scrim'), chatEl = $('chat'), scrollEl = $('scroll'), inputEl = $('input'), sendBtn = $('sendBtn');
+const rail = $('rail'), scrim = $('scrim'), chatEl = $('chat'), chatListEl = $('chatList'), scrollEl = $('scroll'), inputEl = $('input'), sendBtn = $('sendBtn');
+const STORE_KEY = 'navisalt_chats_v1';
 const starters = [
   'Explain how a CPU L1 cache resolves a read miss.',
   'Write a C++20 lock-free single-producer ring buffer.',
   'Compare speculative decoding with standard autoregressive decode.'
 ];
-let modelId = '', messages = [], ctrl = null, tempInit = false, serverOk = false;
+let modelId = '', sessions = [], activeId = '', messages = [], ctrl = null, cfgInit = false, serverOk = false, serverMaxSeq = 0;
+
+function makeId(){return 'c'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);}
+function makeSession(){return {id:makeId(),title:'New chat',updatedAt:Date.now(),messages:[]};}
+function currentSession(){
+  let s=sessions.find(x=>x.id===activeId);
+  if(!s){s=makeSession();sessions.unshift(s);activeId=s.id;}
+  return s;
+}
+function saveSessions(){
+  try{localStorage.setItem(STORE_KEY,JSON.stringify({activeId,sessions}));}catch(_){}
+}
+function loadSessions(){
+  try{
+    const raw=localStorage.getItem(STORE_KEY);
+    if(raw){
+      const d=JSON.parse(raw);
+      if(Array.isArray(d.sessions)&&d.sessions.length){
+        sessions=d.sessions.filter(s=>s&&typeof s.id==='string'&&Array.isArray(s.messages));
+        activeId=sessions.some(s=>s.id===d.activeId)?d.activeId:(sessions[0]?sessions[0].id:'');
+      }
+    }
+  }catch(_){}
+  if(!sessions.length){const s=makeSession();sessions=[s];activeId=s.id;}
+  messages=currentSession().messages;
+}
+function renderSessionList(){
+  chatListEl.innerHTML='';
+  for(const s of sessions){
+    const row=document.createElement('div');
+    row.className='chat-item'+(s.id===activeId?' active':'');
+    row.setAttribute('role','listitem');
+    const btn=document.createElement('button');
+    btn.type='button';btn.className='chat-sel';btn.textContent=s.title||'New chat';btn.title=s.title||'New chat';
+    btn.onclick=()=>selectSession(s.id);
+    const del=document.createElement('button');
+    del.type='button';del.className='chat-del';del.textContent='\u00d7';del.setAttribute('aria-label','Delete chat');
+    del.onclick=e=>{e.stopPropagation();deleteSession(s.id);};
+    row.append(btn,del);
+    chatListEl.appendChild(row);
+  }
+}
+function renderActiveChat(){
+  chatEl.innerHTML='';
+  if(!messages.length){renderEmpty();return;}
+  for(const m of messages){
+    if(m.role==='user')addUserTurn(m.content);
+    else{
+      const ui=addAssistantTurn();
+      renderAssistant(ui.body,m.content||'',!!m.expectThink);
+      if(m.meta)ui.meta.textContent=m.meta;
+    }
+  }
+  scrollEl.scrollTop=scrollEl.scrollHeight;
+}
+function selectSession(id){
+  if(ctrl)ctrl.abort();
+  const s=sessions.find(x=>x.id===id);
+  if(!s)return;
+  activeId=s.id;messages=s.messages;
+  saveSessions();renderSessionList();renderActiveChat();setRail(false);inputEl.focus();
+}
+function newSession(){
+  if(ctrl)ctrl.abort();
+  const cur=currentSession();
+  if(!cur.messages.length){setRail(false);inputEl.focus();return;}
+  const s=makeSession();
+  sessions.unshift(s);activeId=s.id;messages=s.messages;
+  saveSessions();renderSessionList();renderActiveChat();setRail(false);inputEl.focus();
+}
+function deleteSession(id){
+  if(id===activeId&&ctrl)ctrl.abort();
+  const idx=sessions.findIndex(x=>x.id===id);
+  if(idx===-1)return;
+  sessions.splice(idx,1);
+  if(!sessions.length){const s=makeSession();sessions=[s];activeId=s.id;}
+  else if(id===activeId){activeId=sessions[Math.min(idx,sessions.length-1)].id;}
+  messages=currentSession().messages;
+  saveSessions();renderSessionList();renderActiveChat();
+}
 
 function esc(s){return s.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function setDots(cls){$('dot').className='dot '+cls;$('dotMob').className='dot '+cls;}
@@ -216,9 +321,13 @@ function fmtMd(text){
   }).join('');
 }
 
-function renderAssistant(bodyEl, raw){
+function renderAssistant(bodyEl, raw, expectThink){
+  bodyEl.dataset.raw=raw;
+  const prev=bodyEl.querySelector('details.think');
+  const isOpen=prev?prev.open:false;
   let think='',ans=raw,closed=true;
   const open=raw.indexOf('<think>');
+  const closeAny=raw.indexOf('</think>');
   if(open!==-1){
     const close=raw.indexOf('</think>',open+7);
     if(close!==-1){
@@ -229,10 +338,18 @@ function renderAssistant(bodyEl, raw){
       ans=raw.slice(0,open);
       closed=false;
     }
+  }else if(closeAny!==-1){
+    think=raw.slice(0,closeAny).trim();
+    ans=raw.slice(closeAny+8).replace(/^\s+/,'');
+  }else if(expectThink&&raw.length>0){
+    think=raw;
+    ans='';
+    closed=false;
   }
   let html='';
   if(think){
-    html+='<details class="think"'+(closed?'':' open')+'><summary>Reasoning</summary><div class="think-body">'+esc(think)+'</div></details>';
+    const lbl=closed?'Thought':'Thinking...';
+    html+='<details class="think"'+(isOpen?' open':'')+'><summary>'+lbl+'</summary><div class="think-body">'+esc(think)+'</div></details>';
   }
   html+=fmtMd(ans);
   bodyEl.innerHTML=html||'<span style="color:var(--mist)">Waiting for first token...</span>';
@@ -282,7 +399,17 @@ async function pollHealth(){
     evEl.textContent=evict+' KiB';evEl.className='stat-v '+(evict===0?'ok':'warn');
     if(typeof d.top_p==='number')$('statTopP').textContent=d.top_p.toFixed(2);
     if(typeof d.top_k==='number')$('statTopK').textContent=String(d.top_k);
-    if(!tempInit&&typeof d.default_temp==='number'){$('temp').value=d.default_temp.toFixed(2);tempInit=true;}
+    if(typeof d.max_seq==='number'&&d.max_seq>0){
+      serverMaxSeq=d.max_seq;
+      $('statMaxSeq').textContent=String(d.max_seq);
+      $('maxTok').max=String(d.max_seq);
+    }
+    if(!cfgInit){
+      if(typeof d.default_temp==='number')$('temp').value=d.default_temp.toFixed(2);
+      if(typeof d.max_tokens==='number'&&d.max_tokens>0)$('maxTok').value=String(d.max_tokens);
+      if(typeof d.no_think==='boolean')$('effort').value=d.no_think?'off':'medium';
+      cfgInit=true;
+    }
   }catch(_){
     serverOk=false;
     if(!ctrl)setDots('err');
@@ -295,24 +422,35 @@ async function send(){
   const text=inputEl.value.trim();
   if(!text)return;
   inputEl.value='';autoSize();setRail(false);
+  const sess=currentSession();
+  if(!messages.length)sess.title=text.slice(0,48);
+  sess.updatedAt=Date.now();
   messages.push({role:'user',content:text});
+  saveSessions();renderSessionList();
   addUserTurn(text);
   const ui=addAssistantTurn();
   renderAssistant(ui.body,'');
   const payloadMsgs=[];
   const sys=$('sysPrompt').value.trim();
   if(sys)payloadMsgs.push({role:'system',content:sys});
-  payloadMsgs.push(...messages);
+  payloadMsgs.push(...messages.map(m=>({role:m.role,content:m.content})));
   const useStream=$('stream').checked;
   const headers={'Content-Type':'application/json'};
   const key=$('apiKey').value.trim();
   if(key)headers['Authorization']='Bearer '+key;
   const rawTemp=parseFloat($('temp').value);
+  let maxTok=parseInt($('maxTok').value,10)||(serverMaxSeq>0?Math.min(serverMaxSeq,2048):2048);
+  if(maxTok<1)maxTok=1;
+  if(serverMaxSeq>0&&maxTok>serverMaxSeq)maxTok=serverMaxSeq;
+  $('maxTok').value=String(maxTok);
+  const effort=$('effort').value;
+  const expectThink=effort!=='off';
   const body={
     model:modelId||'navisalt-qwen4-35b-a3b',
     messages:payloadMsgs,
     temperature:Number.isFinite(rawTemp)?rawTemp:0,
-    max_tokens:parseInt($('maxTok').value,10)||512,
+    max_tokens:maxTok,
+    reasoning_effort:effort,
     stream:useStream
   };
   ctrl=new AbortController();
@@ -341,7 +479,7 @@ async function send(){
           try{
             const j=JSON.parse(data);
             const delta=j.choices&&j.choices[0]&&j.choices[0].delta&&j.choices[0].delta.content;
-            if(delta){acc+=delta;tokens++;renderAssistant(ui.body,acc);scrollEl.scrollTop=scrollEl.scrollHeight;}
+            if(delta){acc+=delta;tokens++;renderAssistant(ui.body,acc,expectThink);scrollEl.scrollTop=scrollEl.scrollHeight;}
             if(j.usage&&j.usage.completion_tokens)tokens=j.usage.completion_tokens;
           }catch(_){}
         }
@@ -350,18 +488,23 @@ async function send(){
       const j=await resp.json();
       acc=(j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content)||'';
       tokens=(j.usage&&j.usage.completion_tokens)||Math.max(1,Math.round(acc.length/4));
-      renderAssistant(ui.body,acc);
+      renderAssistant(ui.body,acc,expectThink);
     }
-    messages.push({role:'assistant',content:acc});
     const sec=Math.max(0.001,(performance.now()-t0)/1000);
-    ui.meta.innerHTML='<span>'+(tokens/sec).toFixed(1)+' tok/s</span><span>'+tokens+' tokens</span><span>'+sec.toFixed(2)+' s</span>';
+    const metaTxt=(tokens/sec).toFixed(1)+' tok/s   '+tokens+' tokens   '+sec.toFixed(2)+' s';
+    messages.push({role:'assistant',content:acc,meta:metaTxt,expectThink});
+    currentSession().updatedAt=Date.now();
+    saveSessions();
+    ui.meta.textContent=metaTxt;
   }catch(e){
     if(e.name==='AbortError'){
-      if(acc)messages.push({role:'assistant',content:acc});
-      ui.meta.innerHTML='<span>Stopped</span>';
+      if(acc)messages.push({role:'assistant',content:acc,meta:'Stopped',expectThink});
+      saveSessions();
+      ui.meta.textContent='Stopped';
     }else{
       ui.body.innerHTML='<div class="err-box">'+esc(e.message)+'</div>';
       messages.pop();
+      saveSessions();renderSessionList();
     }
   }finally{
     ctrl=null;setBusy(false);pollHealth();
@@ -381,11 +524,13 @@ chatEl.addEventListener('click',e=>{
 $('openRail').onclick=()=>setRail(true);
 $('closeRail').onclick=()=>setRail(false);
 scrim.onclick=()=>setRail(false);
-$('newBtn').onclick=()=>{if(ctrl)ctrl.abort();messages=[];renderEmpty();setRail(false);inputEl.focus();};
+$('newBtn').onclick=newSession;
 sendBtn.onclick=send;
 inputEl.addEventListener('input',autoSize);
 inputEl.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});
-renderEmpty();
+loadSessions();
+renderSessionList();
+renderActiveChat();
 pollHealth();
 setInterval(pollHealth,5000);
 </script>

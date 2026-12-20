@@ -452,6 +452,7 @@ int main() {
         {"serve --max-queue junk", {"serve", "--max-queue", "junk"}, "--max-queue"},
         {"serve --kv-blocks 0", {"serve", "--kv-blocks", "0"}, "--kv-blocks"},
         {"serve --max-seq 0", {"serve", "--max-seq", "0"}, "--max-seq"},
+        {"serve --max-tokens 0", {"serve", "--max-tokens", "0"}, "--max-tokens"},
         {"serve --reserve-mib -1", {"serve", "--reserve-mib", "-1"}, "--reserve-mib"},
         {"serve --threads 0", {"serve", "--threads", "0"}, "--threads"},
         {"serve --threads 257", {"serve", "--threads", "257"}, "--threads"},
@@ -484,6 +485,7 @@ int main() {
             "top_p = 0.90\n"
             "top_k = 30\n"
             "max_seq = 4096\n"
+            "max_tokens = 1024\n"
             "max_slots = 2\n"
             "kv_blocks = 128\n";
         const ssize_t wr = ::write(pfd, content.data(), content.size());
@@ -531,7 +533,9 @@ int main() {
         if (!raw_request(pport, get_request("/health"), presp) || status_of(presp) != 200 ||
             !contains(body_of(presp), "\"default_temp\":1.00") ||
             !contains(body_of(presp), "\"top_p\":0.90") ||
-            !contains(body_of(presp), "\"top_k\":30")) {
+            !contains(body_of(presp), "\"top_k\":30") ||
+            !contains(body_of(presp), "\"max_seq\":4096") ||
+            !contains(body_of(presp), "\"max_tokens\":1024")) {
             stop_child(ppid);
             ::unlink(preset_path.c_str());
             return fail("preset serve /health sampling defaults mismatch");

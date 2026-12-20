@@ -57,6 +57,7 @@ int main() {
     src.top_p = 0.90f;
     src.top_k = 40;
     src.max_seq = 32768;
+    src.max_tokens = 4096;
     src.reserve_mib = 1024;
     src.threads = 8;
     src.no_think = true;
@@ -89,7 +90,7 @@ int main() {
     if (dst.name != src.name || dst.model != src.model || dst.host != src.host ||
         dst.port != src.port || dst.spec != src.spec ||
         dst.temp != src.temp || dst.top_p != src.top_p || dst.top_k != src.top_k ||
-        dst.max_seq != src.max_seq ||
+        dst.max_seq != src.max_seq || dst.max_tokens != src.max_tokens ||
         dst.reserve_mib != src.reserve_mib || dst.threads != src.threads ||
         dst.no_think != src.no_think || dst.sieve != src.sieve ||
         dst.max_slots != src.max_slots || dst.max_queue != src.max_queue ||
@@ -131,6 +132,7 @@ int main() {
         expect_load_fail(bad_path.string(), "temp = 2.5\n", "temp out of range") != 0 ||
         expect_load_fail(bad_path.string(), "top_p = 0.0\n", "top_p out of range") != 0 ||
         expect_load_fail(bad_path.string(), "top_k = -1\n", "top_k out of range") != 0 ||
+        expect_load_fail(bad_path.string(), "max_seq = 2048\nmax_tokens = 4096\n", "max_tokens > max_seq") != 0 ||
         expect_load_fail(bad_path.string(), "port = 70000\n", "port out of range") != 0 ||
         expect_load_fail(bad_path.string(), "threads = 0\n", "threads out of range") != 0 ||
         expect_load_fail(bad_path.string(), "unknown_key = 1\n", "unknown key") != 0 ||
@@ -221,7 +223,8 @@ int main() {
     if (!contains(direct_cmd, "--port 9090") || !contains(direct_cmd, "--sam-only") ||
         !contains(direct_cmd, "--temp 1.00") || !contains(direct_cmd, "--top-p 0.90") ||
         !contains(direct_cmd, "--top-k 40") ||
-        !contains(direct_cmd, "--max-seq 32768") || !contains(direct_cmd, "--no-think") ||
+        !contains(direct_cmd, "--max-seq 32768") || !contains(direct_cmd, "--max-tokens 4096") ||
+        !contains(direct_cmd, "--no-think") ||
         !contains(direct_cmd, "--sieve") || contains(direct_cmd, "secret")) {
         fs::remove_all(tmp_dir);
         return fail("format_serve_command direct form mismatch or leaked secret");

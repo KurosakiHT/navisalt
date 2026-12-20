@@ -402,7 +402,8 @@ std::string flatten_prompt(const JsonValue& root, const std::vector<std::pair<st
 }
 
 bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style,
-                        int max_tokens_limit, float default_temp, ChatRequest& req) {
+                        int max_tokens_limit, int default_max_tokens, float default_temp,
+                        ChatRequest& req) {
     if (max_tokens_limit <= 0) return false;
     JsonValue root;
     JsonParser parser(body);
@@ -413,12 +414,20 @@ bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style,
     req = ChatRequest{};
     req.api_style = style;
     req.model = string_field(root, "model");
-    const int default_max_tokens = max_tokens_limit < 256 ? max_tokens_limit : 256;
     if (!int_field_in_range(root, "max_tokens", 1, max_tokens_limit, default_max_tokens,
                             &req.max_tokens)) {
         return false;
     }
     if (!float_field_in_range(root, "temperature", default_temp, &req.temperature)) return false;
+    if (const JsonValue* eff = root.find("reasoning_effort")) {
+        if (eff->type != JsonValue::STRING) return false;
+        const std::string& e = eff->str;
+        if (!e.empty() && e != "off" && e != "none" && e != "low" && e != "medium" &&
+            e != "high") {
+            return false;
+        }
+        req.reasoning_effort = e;
+    }
     req.stream = bool_field(root, "stream", false);
     req.prompt = flatten_prompt(root, {});
     return true;
@@ -475,16 +484,22 @@ bool constant_time_equal(const std::string& a, const std::string& b) {
 
 HttpServer::HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
                        std::string api_key, int max_tokens_limit,
-                       float default_temp, float default_top_p, int default_top_k)
+                       float default_temp, float default_top_p, int default_top_k,
+                       int default_max_tokens, bool default_no_think)
     : host_(std::move(host)),
       port_(port),
       model_id_(std::move(model_id)),
       gen_fn_(std::move(gen_fn)),
       api_key_(std::move(api_key)),
       max_tokens_limit_(max_tokens_limit > 0 ? max_tokens_limit : 2048),
+      default_max_tokens_(default_max_tokens > 0
+                              ? (default_max_tokens < max_tokens_limit_ ? default_max_tokens
+                                                                       : max_tokens_limit_)
+                              : (max_tokens_limit_ < 256 ? max_tokens_limit_ : 256)),
       default_temp_(default_temp),
       default_top_p_(default_top_p),
-      default_top_k_(default_top_k) {}
+      default_top_k_(default_top_k),
+      default_no_think_(default_no_think) {}
 
 HttpServer::~HttpServer() {
     stop();
@@ -936,10 +951,12 @@ void HttpServer::handle_health(int fd) {
     const ProcessMemStats mem = probe_process_mem();
     uint64_t evicted_kib = 0;
     if (!read_amd_evicted_vram_kib(&evicted_kib)) evicted_kib = 0;
-    char tbuf[64];
-    std::snprintf(tbuf, sizeof(tbuf), ",\"default_temp\":%.2f,\"top_p\":%.2f,\"top_k\":%d",
+    char tbuf[160];
+    std::snprintf(tbuf, sizeof(tbuf),
+                  ",\"default_temp\":%.2f,\"top_p\":%.2f,\"top_k\":%d,\"max_seq\":%d,\"max_tokens\":%d,\"no_think\":%s",
                   static_cast<double>(default_temp_), static_cast<double>(default_top_p_),
-                  default_top_k_);
+                  default_top_k_, max_tokens_limit_, default_max_tokens_,
+                  default_no_think_ ? "true" : "false");
     std::string body = "{\"status\":\"ok\",\"model\":\"" + json_escape(model_id_) +
                        "\",\"vm_rss_kb\":" + std::to_string(mem.vm_rss_kb) +
                        ",\"vm_swap_kb\":" + std::to_string(mem.vm_swap_kb) +
@@ -987,7 +1004,8 @@ void HttpServer::handle_models(int fd) {
 
 void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     ChatRequest req;
-    if (!parse_chat_request(body, ChatRequest::OPENAI, max_tokens_limit_, default_temp_, req)) {
+    if (!parse_chat_request(body, ChatRequest::OPENAI, max_tokens_limit_, default_max_tokens_,
+                            default_temp_, req)) {
         send_error(fd, 400, "Bad Request", "invalid JSON chat completion request");
         return;
     }
@@ -1063,7 +1081,8 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
 void HttpServer::handle_messages(int fd, const std::string& body) {
     ChatRequest req;
-    if (!parse_chat_request(body, ChatRequest::ANTHROPIC, max_tokens_limit_, default_temp_, req)) {
+    if (!parse_chat_request(body, ChatRequest::ANTHROPIC, max_tokens_limit_, default_max_tokens_,
+                            default_temp_, req)) {
         send_error(fd, 400, "Bad Request", "invalid JSON messages request");
         return;
     }

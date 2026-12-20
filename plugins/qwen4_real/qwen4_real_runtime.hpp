@@ -37,7 +37,8 @@ class Qwen4RealRuntime {
     // Calls on_piece after each decoded token. Returning false aborts generation.
     void generate(const std::string &prompt, int max_new_tokens, float temp, bool raw_prompt,
                   std::string *out_text, RealRunStats *stats, bool stream_stdout,
-                  const std::function<bool(const std::string &)> &on_piece);
+                  const std::function<bool(const std::string &)> &on_piece,
+                  int no_think_override = -1);
 
   private:
     struct Impl;

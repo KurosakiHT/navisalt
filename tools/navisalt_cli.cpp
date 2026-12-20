@@ -126,7 +126,7 @@ void print_usage() {
               << "  navisalt calibrate [--plugin-dir <dir>] [--model <dir>] [--reserve-mib <N>] [--out <file>]\n"
               << "  navisalt inspect-model <path-to-gguf-or-dir>\n"
               << "  navisalt serve [--preset <name|file>] [--host <ip>] [--port <N>] [--model <dir>] [--max-slots <N>] [--max-queue <N>]\n"
-              << "                 [--kv-blocks <N>] [--max-seq <N>] [--reserve-mib <N>] [--threads <N>]\n"
+              << "                 [--kv-blocks <N>] [--max-seq <N>] [--max-tokens <N>] [--reserve-mib <N>] [--threads <N>]\n"
               << "                 [--temp <T>] [--top-p <P>] [--top-k <K>]\n"
               << "                 [--mtp | --sam-only | --no-spec] [--no-think] [--sieve]\n"
               << "                 [--api-key <key>]   (or NAVISALT_API_KEY; auto-generated for non-loopback binds)\n";
@@ -300,7 +300,8 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
               int max_slots, size_t max_queue, const navisalt::serving::KvPoolConfig& kv_cfg,
               int max_seq, int reserve_mib, int threads, bool no_think, bool use_sieve,
               const std::string& api_key, const std::string& spec_mode = "none",
-              float default_temp = 0.0f, float top_p = 0.95f, int top_k = 20) {
+              float default_temp = 0.0f, float top_p = 0.95f, int top_k = 20,
+              int max_tokens = 0) {
     std::string effective_key = api_key;
     if (!navisalt::is_loopback_host(host) && effective_key.empty()) {
         effective_key = navisalt::generate_api_key();
@@ -338,8 +339,9 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                       << ", temp=" << default_temp
                       << ", top_p=" << top_p
                       << ", top_k=" << top_k
-                      << ", max_seq=" << max_seq
-                      << ", reserve=" << reserve_mib << " MiB"
+                      << ", max_seq=" << max_seq;
+            if (max_tokens > 0) std::cerr << ", max_tokens=" << max_tokens;
+            std::cerr << ", reserve=" << reserve_mib << " MiB"
                       << ", threads=" << threads << ")..."
                       << std::defaultfloat << std::endl;
             const auto load_t0 = std::chrono::steady_clock::now();
@@ -427,11 +429,25 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             const int n_predict = req.max_tokens > 0 ? req.max_tokens : 1;
             int produced = 0;
             bool aborted = false;
+            std::string eff_prompt = req.prompt;
+            int no_think_override = -1;
+            if (req.reasoning_effort == "off" || req.reasoning_effort == "none") {
+                no_think_override = 1;
+            } else if (req.reasoning_effort == "low") {
+                no_think_override = 0;
+                eff_prompt = "Think briefly (1-2 short sentences) before answering.\n\n" + req.prompt;
+            } else if (req.reasoning_effort == "medium") {
+                no_think_override = 0;
+            } else if (req.reasoning_effort == "high") {
+                no_think_override = 0;
+                eff_prompt = "Think thoroughly step by step and verify your reasoning before answering.\n\n" +
+                             req.prompt;
+            }
             {
                 std::lock_guard<std::mutex> runtime_lock(runtime_mu);
                 try {
                     real_runtime->generate(
-                        req.prompt, n_predict, req.temperature, false, &generated, &stats, false,
+                        eff_prompt, n_predict, req.temperature, false, &generated, &stats, false,
                         [&](const std::string& piece) -> bool {
                             ++produced;
                             navisalt::GenerationChunk chunk;
@@ -445,7 +461,8 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                                 return false;
                             }
                             return true;
-                        });
+                        },
+                        no_think_override);
                 } catch (const std::exception& e) {
                     std::cerr << "error: real generation failed: " << e.what() << "\n";
                     return false;
@@ -519,7 +536,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
     };
 
     navisalt::HttpServer server(host, port, model_id, gen_fn, effective_key, max_seq,
-                                default_temp, top_p, top_k);
+                                default_temp, top_p, top_k, max_tokens, no_think);
 
     g_serve_stop.store(false, std::memory_order_relaxed);
     struct sigaction sa {};
@@ -608,7 +625,8 @@ int cmd_tui(int argc, char** argv) {
                      res.preset.max_slots, res.preset.max_queue, kv_cfg,
                      res.preset.max_seq, res.preset.reserve_mib, res.preset.threads,
                      res.preset.no_think, res.preset.sieve, api_key, res.preset.spec,
-                     res.preset.temp, res.preset.top_p, res.preset.top_k);
+                     res.preset.temp, res.preset.top_p, res.preset.top_k,
+                     res.preset.max_tokens);
 }
 
 int cmd_inspect(const std::string& raw_target) {
@@ -701,6 +719,7 @@ int main(int argc, char** argv) {
         int max_slots = 4;
         size_t max_queue = 64;
         int max_seq = 2048;
+        int max_tokens = 0;
         int reserve_mib = 512;
         int threads = 6;
         bool no_think = false;
@@ -735,6 +754,7 @@ int main(int argc, char** argv) {
                 max_queue = preset.max_queue;
                 kv_cfg.total_blocks = preset.kv_blocks;
                 max_seq = preset.max_seq;
+                max_tokens = preset.max_tokens;
                 reserve_mib = preset.reserve_mib;
                 threads = preset.threads;
                 no_think = preset.no_think;
@@ -822,6 +842,8 @@ int main(int argc, char** argv) {
                     return 1;
             } else if (arg == "--max-seq") {
                 if (!take_int(max_seq, 1, std::numeric_limits<int>::max(), ">= 1")) return 1;
+            } else if (arg == "--max-tokens") {
+                if (!take_int(max_tokens, 1, std::numeric_limits<int>::max(), ">= 1")) return 1;
             } else if (arg == "--reserve-mib") {
                 if (!take_int(reserve_mib, 0, std::numeric_limits<int>::max(), ">= 0")) return 1;
             } else if (arg == "--threads") {
@@ -840,9 +862,14 @@ int main(int argc, char** argv) {
                 spec_mode = "none";
             }
         }
+        if (max_tokens > max_seq) {
+            std::cerr << "error: --max-tokens (" << max_tokens << ") exceeds --max-seq ("
+                      << max_seq << ")\n";
+            return 1;
+        }
         return cmd_serve(host, port, serve_model_dir, max_slots, max_queue, kv_cfg, max_seq,
                          reserve_mib, threads, no_think, use_sieve, api_key, spec_mode,
-                         default_temp, top_p, top_k);
+                         default_temp, top_p, top_k, max_tokens);
     }
     print_usage();
     return 1;
