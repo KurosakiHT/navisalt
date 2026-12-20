@@ -5,7 +5,9 @@
 #include "sam_speculator.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <random>
 
 namespace navisalt::spec {
@@ -169,6 +171,152 @@ inline int verify_greedy(const int32_t* draft, int draft_count,
 
 inline double uniform01(std::mt19937_64& rng) noexcept {
     return static_cast<double>(rng() >> 11) * (1.0 / 9007199254740992.0);
+}
+
+// Normalized target distribution over the kept top-k/top-p support. token_ids maps
+// logits indices to vocabulary ids; null means index == token id.
+struct SamplingDistribution {
+    std::vector<int32_t> tokens;
+    std::vector<double> probs;
+
+    bool empty() const noexcept { return tokens.empty(); }
+
+    double probability(int32_t token) const noexcept {
+        for (std::size_t i = 0; i < tokens.size(); ++i)
+            if (tokens[i] == token) return probs[i];
+        return 0.0;
+    }
+};
+
+inline SamplingDistribution build_sampling_distribution(
+    const float* logits, int logits_count, const int32_t* token_ids,
+    float temp, int top_k, float top_p) {
+    SamplingDistribution dist;
+    if (!logits || logits_count <= 0 || !(temp > 0.f) || !std::isfinite(temp)) return dist;
+    const float peak = *std::max_element(logits, logits + logits_count);
+    if (!std::isfinite(peak)) return dist;
+    std::vector<int> idx(static_cast<std::size_t>(logits_count));
+    std::iota(idx.begin(), idx.end(), 0);
+    int k = logits_count;
+    if (top_k > 0 && top_k < k) k = top_k;
+    if (k < 1) return dist;
+    auto better = [&](int a, int b) { return logits[a] > logits[b]; };
+    if (k < logits_count)
+        std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), better);
+    else
+        std::sort(idx.begin(), idx.end(), better);
+    idx.resize(static_cast<std::size_t>(k));
+    std::vector<float> weights(static_cast<std::size_t>(k));
+    double sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+        const float p = std::exp((logits[idx[static_cast<std::size_t>(i)]] - peak) / temp);
+        weights[static_cast<std::size_t>(i)] = p;
+        sum += static_cast<double>(p);
+    }
+    if (!(sum > 0.0)) return dist;
+    int keep = k;
+    if (top_p > 0.f && top_p < 1.f) {
+        double cum = 0.0;
+        for (int i = 0; i < k; ++i) {
+            cum += static_cast<double>(weights[static_cast<std::size_t>(i)]) / sum;
+            if (cum >= static_cast<double>(top_p)) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    double kept_sum = 0.0;
+    for (int i = 0; i < keep; ++i)
+        kept_sum += static_cast<double>(weights[static_cast<std::size_t>(i)]);
+    if (!(kept_sum > 0.0)) return dist;
+    for (int i = 0; i < keep; ++i) {
+        const float w = weights[static_cast<std::size_t>(i)];
+        if (!(w > 0.f) || !std::isfinite(w)) continue;
+        const int index = idx[static_cast<std::size_t>(i)];
+        dist.tokens.push_back(token_ids ? token_ids[index] : static_cast<int32_t>(index));
+        dist.probs.push_back(static_cast<double>(w) / kept_sum);
+    }
+    return dist;
+}
+
+inline int32_t sample_distribution(const SamplingDistribution& dist,
+                                   std::mt19937_64& rng) noexcept {
+    if (dist.tokens.empty()) return 0;
+    const double u = uniform01(rng);
+    double acc = 0.0;
+    for (std::size_t i = 0; i < dist.tokens.size(); ++i) {
+        acc += dist.probs[i];
+        if (u < acc) return dist.tokens[i];
+    }
+    return dist.tokens.back();
+}
+
+// Exact rejection sampling for a deterministic proposal (point mass q at
+// draft_token). Accept with probability p[draft], otherwise sample from the
+// normalized residual max(p - q, 0); q has mass one only at draft_token.
+inline int32_t verify_deterministic(int32_t draft_token,
+                                    const SamplingDistribution& target,
+                                    std::mt19937_64& rng) noexcept {
+    if (target.tokens.empty()) return 0;
+    constexpr double q = 1.0;
+    const double p_draft = target.probability(draft_token);
+    const double accept_prob = std::min(1.0, p_draft / q);
+    if (uniform01(rng) < accept_prob) return draft_token;
+    double residual_sum = 0.0;
+    for (std::size_t i = 0; i < target.tokens.size(); ++i) {
+        const double q_v = target.tokens[i] == draft_token ? q : 0.0;
+        const double diff = target.probs[i] - q_v;
+        if (diff > 0.0) residual_sum += diff;
+    }
+    if (residual_sum > 0.0) {
+        const double r = uniform01(rng) * residual_sum;
+        double acc = 0.0;
+        int32_t last = 0;
+        for (std::size_t i = 0; i < target.tokens.size(); ++i) {
+            const double q_v = target.tokens[i] == draft_token ? q : 0.0;
+            const double diff = target.probs[i] - q_v;
+            if (!(diff > 0.0)) continue;
+            last = target.tokens[i];
+            acc += diff;
+            if (r < acc) return target.tokens[i];
+        }
+        return last;
+    }
+    // Degenerate residual fallback: draw directly from the target distribution.
+    return sample_distribution(target, rng);
+}
+
+// Verifies a deterministic draft sequence against per-row target distributions.
+// On first rejection emits the residual replacement token; when every draft is
+// accepted emits a bonus token sampled from target[draft_count].
+inline int verify_deterministic_batch(const int32_t* draft, int draft_count,
+                                      const SamplingDistribution* target, int target_count,
+                                      std::mt19937_64& rng,
+                                      int32_t* out_tokens = nullptr,
+                                      int* out_accepted = nullptr) noexcept {
+    if (out_accepted) *out_accepted = 0;
+    if (!target || target_count <= 0) return 0;
+    if (!draft || draft_count < 0) draft_count = 0;
+    int max_draft = std::min(draft_count, target_count - 1);
+    if (max_draft < 0) max_draft = 0;
+    int accepted = 0;
+    int32_t final_token = 0;
+    bool rejected = false;
+    for (; accepted < max_draft; ++accepted) {
+        const int32_t tok = verify_deterministic(draft[accepted], target[accepted], rng);
+        if (tok != draft[accepted]) {
+            final_token = tok;
+            rejected = true;
+            break;
+        }
+    }
+    if (!rejected) final_token = sample_distribution(target[accepted], rng);
+    if (out_tokens) {
+        for (int i = 0; i < accepted; ++i) out_tokens[i] = draft[i];
+        out_tokens[accepted] = final_token;
+    }
+    if (out_accepted) *out_accepted = accepted;
+    return accepted + 1;
 }
 
 // Exact speculative rejection sampling for one drafted token. Accepts with

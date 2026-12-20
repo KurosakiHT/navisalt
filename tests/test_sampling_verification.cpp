@@ -1,0 +1,286 @@
+#include "mtp_speculator.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+namespace {
+
+using navisalt::spec::SamplingDistribution;
+using navisalt::spec::build_sampling_distribution;
+using navisalt::spec::sample_distribution;
+using navisalt::spec::verify_deterministic;
+using navisalt::spec::verify_deterministic_batch;
+using navisalt::spec::verify_stochastic;
+
+int g_failures = 0;
+
+void expect(bool cond, const char* msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_failures;
+    }
+}
+
+double sum_probs(const SamplingDistribution& d) {
+    double sum = 0.0;
+    for (double p : d.probs) sum += p;
+    return sum;
+}
+
+void test_distribution_builder() {
+    const float logits[] = {3.f, 2.f, 1.f, 0.f};
+    const int32_t ids[] = {100, 200, 300, 400};
+
+    auto full = build_sampling_distribution(logits, 4, ids, 1.f, 4, 1.f);
+    expect(full.tokens.size() == 4, "full distribution keeps all tokens");
+    expect(full.tokens[0] == 100 && full.tokens[1] == 200 && full.tokens[2] == 300 &&
+               full.tokens[3] == 400,
+           "distribution maps sorted indices to token ids");
+    expect(std::abs(sum_probs(full) - 1.0) < 1e-12, "distribution normalized");
+    const double denom = 1.0 + std::exp(-1.0) + std::exp(-2.0) + std::exp(-3.0);
+    expect(std::abs(full.probability(100) - 1.0 / denom) < 1e-6 &&
+               std::abs(full.probability(400) - std::exp(-3.0) / denom) < 1e-6,
+           "distribution matches softmax with temperature");
+
+    auto topk = build_sampling_distribution(logits, 4, ids, 1.f, 2, 1.f);
+    expect(topk.tokens.size() == 2 && topk.probability(100) > 0.0 &&
+               topk.probability(200) > 0.0 && topk.probability(300) == 0.0,
+           "top-k restricts support to highest logits");
+    expect(std::abs(sum_probs(topk) - 1.0) < 1e-12, "top-k renormalized");
+
+    auto topp = build_sampling_distribution(logits, 4, ids, 1.f, 4, 0.7f);
+    expect(topp.tokens.size() == 2 && topp.tokens[0] == 100 && topp.tokens[1] == 200,
+           "top-p keeps prefix crossing mass threshold");
+    const double kept = 1.0 + std::exp(-1.0);
+    expect(std::abs(topp.probability(100) - 1.0 / kept) < 1e-6 &&
+               std::abs(topp.probability(200) - std::exp(-1.0) / kept) < 1e-6,
+           "top-p renormalizes kept mass");
+
+    auto one = build_sampling_distribution(logits, 4, ids, 1.f, 1, 1.f);
+    expect(one.tokens.size() == 1 && one.tokens[0] == 100 &&
+               std::abs(one.probs[0] - 1.0) < 1e-12,
+           "top-k=1 yields point mass");
+
+    auto no_trunc = build_sampling_distribution(logits, 4, ids, 1.f, 0, 1.f);
+    expect(no_trunc.tokens.size() == 4, "top-k=0 and top-p=1 keep all tokens");
+
+    auto sharp = build_sampling_distribution(logits, 4, ids, 0.25f, 4, 1.f);
+    auto flat = build_sampling_distribution(logits, 4, ids, 2.f, 4, 1.f);
+    expect(sharp.probability(100) > full.probability(100) &&
+               flat.probability(100) < full.probability(100) &&
+               std::abs(sum_probs(flat) - 1.0) < 1e-12,
+           "temperature changes distribution shape");
+
+    expect(build_sampling_distribution(logits, 4, ids, 0.f, 4, 1.f).empty(),
+           "nonpositive temperature yields empty distribution");
+}
+
+void test_rejection_distribution() {
+    const SamplingDistribution target{{1, 2, 3, 4}, {0.1, 0.2, 0.3, 0.4}};
+    const int32_t drafts[] = {1, 4, 99};
+    constexpr int kTrials = 30000;
+    for (int32_t draft : drafts) {
+        std::mt19937_64 rng(0x123456789ABCDEFULL ^ static_cast<uint64_t>(draft));
+        std::vector<int> counts(5, 0);
+        for (int t = 0; t < kTrials; ++t) {
+            const int32_t out = verify_deterministic(draft, target, rng);
+            if (out < 1 || out > 4) {
+                expect(false, "rejection output stays in target support");
+                return;
+            }
+            ++counts[static_cast<std::size_t>(out)];
+        }
+        for (int tok = 1; tok <= 4; ++tok) {
+            const double emp = static_cast<double>(counts[static_cast<std::size_t>(tok)]) / kTrials;
+            const double want = target.probability(tok);
+            if (std::abs(emp - want) > 0.015) {
+                std::fprintf(stderr, "  draft=%d token=%d emp=%.5f want=%.5f\n", draft, tok,
+                             emp, want);
+            }
+            expect(std::abs(emp - want) < 0.015,
+                   "deterministic proposal rejection sampling matches target distribution");
+        }
+    }
+
+    // Point-mass dense verifier keeps the same deterministic-proposal semantics.
+    const float p_target[] = {0.1f, 0.2f, 0.3f, 0.4f};
+    const float q_point[] = {1.0f, 0.0f, 0.0f, 0.0f};
+    std::mt19937_64 dense_rng(777);
+    std::vector<int> dense_counts(4, 0);
+    for (int t = 0; t < kTrials; ++t) {
+        const int32_t out = verify_stochastic(0, p_target, q_point, 4, dense_rng);
+        if (out < 0 || out >= 4) {
+            expect(false, "dense deterministic proposal output in vocab");
+            return;
+        }
+        ++dense_counts[static_cast<std::size_t>(out)];
+    }
+    for (int tok = 0; tok < 4; ++tok) {
+        const double emp = static_cast<double>(dense_counts[static_cast<std::size_t>(tok)]) /
+                           kTrials;
+        expect(std::abs(emp - p_target[tok]) < 0.015,
+               "dense point-mass rejection sampling matches target distribution");
+    }
+
+    // Filtered target distribution: proposals inside and outside kept support.
+    const float logits[] = {2.f, 1.f, 0.f, -1.f};
+    auto filtered = build_sampling_distribution(logits, 4, nullptr, 1.f, 3, 0.8f);
+    expect(filtered.tokens.size() == 2, "filtered target has two kept tokens");
+    for (int32_t draft : {0, 3}) {
+        std::mt19937_64 rng(99 + draft);
+        std::vector<int> counts(2, 0);
+        for (int t = 0; t < kTrials; ++t) {
+            const int32_t out = verify_deterministic(draft, filtered, rng);
+            const auto it = std::find(filtered.tokens.begin(), filtered.tokens.end(), out);
+            if (it == filtered.tokens.end()) {
+                expect(false, "filtered rejection output stays in support");
+                return;
+            }
+            ++counts[static_cast<std::size_t>(it - filtered.tokens.begin())];
+        }
+        for (std::size_t i = 0; i < filtered.tokens.size(); ++i) {
+            const double emp = static_cast<double>(counts[i]) / kTrials;
+            expect(std::abs(emp - filtered.probs[i]) < 0.015,
+                   "filtered rejection sampling matches filtered target");
+        }
+    }
+
+    // Deterministic seed reproducibility for sampling and rejection.
+    std::mt19937_64 rng_a(424242), rng_b(424242);
+    bool reproducible = true;
+    for (int t = 0; t < 500; ++t) {
+        const int32_t draft = drafts[t % 3];
+        const int32_t sa = sample_distribution(target, rng_a);
+        const int32_t sb = sample_distribution(target, rng_b);
+        const int32_t va = verify_deterministic(draft, target, rng_a);
+        const int32_t vb = verify_deterministic(draft, target, rng_b);
+        if (sa != sb || va != vb) reproducible = false;
+    }
+    expect(reproducible, "fixed seed reproduces sampling and rejection draws");
+}
+
+void test_batch_verification() {
+    const SamplingDistribution p0{{10, 20, 30}, {0.5, 0.3, 0.2}};
+    const SamplingDistribution p1{{10, 20, 30}, {0.2, 0.5, 0.3}};
+    const SamplingDistribution p2{{10, 20, 30}, {0.1, 0.1, 0.8}};
+    const SamplingDistribution targets[] = {p0, p1, p2};
+    const int32_t draft[] = {10, 20};
+    constexpr int kTrials = 30000;
+
+    std::mt19937_64 rng(0xABCDEF12345ULL);
+    std::vector<int> first_counts(3, 0);
+    int accept_ge1 = 0, accept_ge2 = 0;
+    for (int t = 0; t < kTrials; ++t) {
+        int32_t out[4]{};
+        int accepted = -1;
+        const int n = verify_deterministic_batch(draft, 2, targets, 3, rng, out, &accepted);
+        if (n != accepted + 1 || accepted < 0 || accepted > 2 || out[0] < 10 ||
+            out[0] > 30 || (out[0] % 10) != 0) {
+            expect(false, "batch verification length/accepted/output bounds");
+            return;
+        }
+        const std::size_t idx = static_cast<std::size_t>((out[0] - 10) / 10);
+        ++first_counts[idx];
+        if (accepted >= 1) ++accept_ge1;
+        if (accepted >= 2) {
+            ++accept_ge2;
+            if (out[1] != 20 || (out[2] != 10 && out[2] != 20 && out[2] != 30)) {
+                expect(false, "all-accepted batch emits drafts then bonus");
+                return;
+            }
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        const double emp = static_cast<double>(first_counts[static_cast<std::size_t>(i)]) /
+                           kTrials;
+        expect(std::abs(emp - p0.probs[static_cast<std::size_t>(i)]) < 0.015,
+               "batch first emitted token follows target distribution");
+    }
+    expect(std::abs(static_cast<double>(accept_ge1) / kTrials - p0.probability(10)) < 0.015,
+           "batch accepts first draft with target probability");
+    expect(std::abs(static_cast<double>(accept_ge2) / kTrials - p0.probability(10) *
+                                                                       p1.probability(20)) <
+               0.015,
+           "batch accepts chained drafts with product target probability");
+
+    // All drafts accepted with probability one: bonus token comes from target[draft_count].
+    const SamplingDistribution sure0{{7}, {1.0}};
+    const SamplingDistribution sure1{{8}, {1.0}};
+    const SamplingDistribution bonus{{10, 20}, {0.25, 0.75}};
+    const SamplingDistribution bonus_targets[] = {sure0, sure1, bonus};
+    const int32_t sure_draft[] = {7, 8};
+    std::mt19937_64 bonus_rng(555);
+    int bonus_counts[2] = {0, 0};
+    for (int t = 0; t < 20000; ++t) {
+        int32_t out[4]{};
+        int accepted = -1;
+        const int n = verify_deterministic_batch(sure_draft, 2, bonus_targets, 3, bonus_rng, out,
+                                                  &accepted);
+        if (n != 3 || accepted != 2 || out[0] != 7 || out[1] != 8 ||
+            (out[2] != 10 && out[2] != 20)) {
+            expect(false, "guaranteed-accept batch emits bonus");
+            return;
+        }
+        ++bonus_counts[out[2] == 20 ? 1 : 0];
+    }
+    expect(std::abs(static_cast<double>(bonus_counts[0]) / 20000 - 0.25) < 0.015 &&
+               std::abs(static_cast<double>(bonus_counts[1]) / 20000 - 0.75) < 0.015,
+           "bonus token sampled from target when all drafts accepted");
+
+    // Draft rejected at first position emits one residual token from target[0].
+    std::mt19937_64 reject_rng(31337);
+    std::vector<int> reject_counts(3, 0);
+    for (int t = 0; t < kTrials; ++t) {
+        int32_t out[4]{};
+        int accepted = -1;
+        const int32_t bad_draft[] = {99, 20};
+        const int n = verify_deterministic_batch(bad_draft, 2, targets, 3, reject_rng, out,
+                                                  &accepted);
+        if (n != 1 || accepted != 0 || out[0] < 10 || out[0] > 30 || (out[0] % 10) != 0) {
+            expect(false, "rejected batch emits one replacement token");
+            return;
+        }
+        ++reject_counts[static_cast<std::size_t>((out[0] - 10) / 10)];
+    }
+    for (int i = 0; i < 3; ++i) {
+        const double emp = static_cast<double>(reject_counts[static_cast<std::size_t>(i)]) /
+                           kTrials;
+        expect(std::abs(emp - p0.probs[static_cast<std::size_t>(i)]) < 0.015,
+               "replacement token follows target distribution");
+    }
+
+    // Deterministic seed reproducibility across batch calls.
+    std::mt19937_64 batch_a(2026), batch_b(2026);
+    bool batch_repro = true;
+    for (int t = 0; t < 200; ++t) {
+        int32_t out_a[4]{}, out_b[4]{};
+        int acc_a = -1, acc_b = -1;
+        const int n_a = verify_deterministic_batch(draft, 2, targets, 3, batch_a, out_a, &acc_a);
+        const int n_b = verify_deterministic_batch(draft, 2, targets, 3, batch_b, out_b, &acc_b);
+        if (n_a != n_b || acc_a != acc_b) {
+            batch_repro = false;
+            break;
+        }
+        for (int i = 0; i < n_a; ++i)
+            if (out_a[i] != out_b[i]) batch_repro = false;
+    }
+    expect(batch_repro, "fixed seed reproduces batch verification");
+}
+
+} // namespace
+
+int main() {
+    test_distribution_builder();
+    test_rejection_distribution();
+    test_batch_verification();
+    if (g_failures > 0) {
+        std::fprintf(stderr, "%d sampling verification test failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("ALL SAMPLING VERIFICATION TESTS PASSED\n");
+    return 0;
+}

@@ -131,6 +131,9 @@ int main() try {
     }
     for (auto mode : {SpecMode::SAM_ONLY, SpecMode::MTP}) {
         cfg.spec_mode = mode;
+        cfg.seed = 0x123456789ABCDEFULL;
+        cfg.top_k = 8;
+        cfg.top_p = 0.9f;
         Qwen4RealRuntime runtime(cfg);
         RealRunStats stats;
         std::string text;
@@ -139,6 +142,18 @@ int main() try {
             (stats.eviction_readable && stats.amd_evicted_vram_kib) || !stats.spec_steps ||
             (mode == SpecMode::MTP && !stats.mtp_ms))
             throw std::runtime_error("Speculation parity or memory check failed: " + text);
+        for (float temp : {1.0f, 0.7f}) {
+            RealRunStats first, second;
+            std::string first_text, second_text;
+            runtime.generate(question, 12, temp, false, &first_text, &first, false);
+            runtime.generate(question, 12, temp, false, &second_text, &second, false);
+            if (first.generated_ids.empty() || first.generated_ids != second.generated_ids ||
+                first_text != second_text || first.vm_swap_kb || second.vm_swap_kb ||
+                (first.eviction_readable && first.amd_evicted_vram_kib) ||
+                (second.eviction_readable && second.amd_evicted_vram_kib) ||
+                first.generated_ids.size() > 12 || !first.spec_steps || !second.spec_steps)
+                throw std::runtime_error("Stochastic speculative seed/rollback check failed");
+        }
     }
     return 0;
 } catch (const std::exception &e) {
