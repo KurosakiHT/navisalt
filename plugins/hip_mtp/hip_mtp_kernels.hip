@@ -632,7 +632,7 @@ __global__ void lm_cutoff_kernel(int *state, const int *histogram, int dim, int 
     if (lane == 31)
         warp_prefix[warp] = v;
     __syncthreads();
-    if (warp == 0) {
+    if (t < 8) {
         int wv = warp_prefix[lane];
         for (int d = 1; d < 8; d <<= 1) {
             int x = __shfl_up(wv, d, 8);

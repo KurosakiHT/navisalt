@@ -146,6 +146,58 @@ int main() try {
         return p;
     };
 
+    // Cross wave and block boundaries with a mid-histogram cutoff. The last
+    // row beats the tie, and the first k-1 tied rows must win in token order.
+    {
+        auto pack_head = reinterpret_cast<decltype(&navisalt_mtp_head_pack)>(
+            dlsym(lib, "navisalt_mtp_head_pack"));
+        auto run_head = reinterpret_cast<decltype(&navisalt_mtp_head_run)>(
+            dlsym(lib, "navisalt_mtp_head_run"));
+        require(pack_head && run_head, "missing draft head symbols");
+        constexpr int vocab = 1031, k = 517, blocks = D / 32;
+        std::vector<uint8_t> lm(vocab * blocks * 34);
+        for (int i = 0; i < vocab * blocks; ++i) {
+            auto row = lm.data() + i * 34;
+            std::memcpy(row, &one, 2);
+            std::fill_n(row + 2, 32, 1);
+            if (i / blocks != vocab - 1)
+                std::fill_n(row + 2, 16, uint8_t(255));
+        }
+        std::vector<float> x(D, 1.f);
+        auto matrix = alloc_copy(lm);
+        auto input = alloc_f32(D, x);
+        std::vector<void *> buffers{matrix, input};
+        auto allocate = [&](auto *&ptr, size_t count) {
+            check(hipMalloc(&ptr, count * sizeof(*ptr)), "draft scratch");
+            buffers.push_back(ptr);
+        };
+        NavisaltMtpHead head{};
+        head.shortlist = k;
+        allocate(head.sign, vocab * blocks);
+        allocate(head.xsign, blocks);
+        allocate(head.histogram, D + 1);
+        allocate(head.similarity, vocab);
+        allocate(head.offsets, (vocab + 255) / 256);
+        allocate(head.state, 3);
+        allocate(head.ids, k);
+        allocate(head.scores, k);
+        NavisaltMtpResult *result = nullptr, best{};
+        allocate(result, 1);
+        require(!pack_head(stream, matrix, &head, vocab, D), "draft pack");
+        require(!run_head(stream, input, matrix, &head, vocab, D, result), "draft shortlist");
+        check(hipStreamSynchronize(stream), "draft sync");
+        std::vector<unsigned> shortlisted(k);
+        check(hipMemcpy(shortlisted.data(), head.ids, k * sizeof(unsigned), hipMemcpyDeviceToHost),
+              "draft ids");
+        check(hipMemcpy(&best, result, sizeof(best), hipMemcpyDeviceToHost), "draft winner");
+        require(best.token == vocab - 1 && best.conf == 1.f && shortlisted[0] == vocab - 1,
+                "incorrect draft winner");
+        for (unsigned i = 1; i < k; ++i)
+            require(shortlisted[i] == i - 1, "incorrect cutoff tie order");
+        for (auto ptr : buffers)
+            check(hipFree(ptr), "draft free");
+    }
+
     std::vector<float> mixed(D), weights(9), inject(4), hidden0(4 * D);
     std::uniform_real_distribution<float> dist(-1.f, 1.f);
     for (float &v : mixed)
