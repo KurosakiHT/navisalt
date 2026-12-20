@@ -841,9 +841,39 @@ struct Qwen4RealRuntime::Impl {
         require(std::isfinite(peak), "Nonfinite logits");
         int id = best - scores.begin();
         if (temp > 0) {
-            for (float &x : scores)
-                x = std::exp((x - peak) / temp);
-            id = std::discrete_distribution<int>(scores.begin(), scores.end())(rng);
+            std::vector<int> idx(scores.size());
+            std::iota(idx.begin(), idx.end(), 0);
+            int k = int(idx.size());
+            if (cfg.top_k > 0 && cfg.top_k < k)
+                k = cfg.top_k;
+            if (k < int(idx.size()))
+                std::partial_sort(idx.begin(), idx.begin() + k, idx.end(),
+                                  [&](int a, int b) { return scores[a] > scores[b]; });
+            else
+                std::sort(idx.begin(), idx.end(), [&](int a, int b) { return scores[a] > scores[b]; });
+            idx.resize(k);
+            std::vector<float> probs(k);
+            double sum = 0;
+            for (int i = 0; i < k; i++) {
+                float p = std::exp((scores[idx[i]] - peak) / temp);
+                probs[i] = p;
+                sum += p;
+            }
+            if (cfg.top_p > 0.f && cfg.top_p < 1.f && sum > 0) {
+                double cum = 0;
+                int keep = k;
+                for (int i = 0; i < k; i++) {
+                    cum += probs[i] / sum;
+                    if (cum >= double(cfg.top_p)) {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+                probs.resize(keep);
+                idx.resize(keep);
+            }
+            int pick = std::discrete_distribution<int>(probs.begin(), probs.end())(rng);
+            id = idx[pick];
         }
         return sign ? int(selected[id]) : id;
     }
@@ -854,6 +884,9 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
                                 RealRunStats *stats, bool stream) {
     auto &r = *impl;
     require(count > 0 && temp >= 0 && std::isfinite(temp), "Invalid generation parameters");
+    require(r.cfg.top_p >= 0.f && r.cfg.top_p <= 1.f && r.cfg.top_k >= 0, "Invalid top_p/top_k");
+    if (r.cfg.seed != 0)
+        r.rng.seed(static_cast<uint32_t>(r.cfg.seed ^ (r.cfg.seed >> 32)));
     require(r.cfg.spec_mode == SpecMode::NONE || temp == 0, "Speculation requires greedy decoding");
     auto tokens =
         r.tokenizer.encode(raw ? prompt

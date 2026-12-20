@@ -7,7 +7,9 @@ namespace navisalt::qwen4 {
 enum class SpecMode { NONE, SAM_ONLY, MTP };
 struct RealRunConfig {
     std::string model_dir;
-    int max_seq = 2048, vram_reserve_mib = 512, threads = 6;
+    int max_seq = 2048, vram_reserve_mib = 512, threads = 6, top_k = 20;
+    float top_p = 0.95f;
+    uint64_t seed = 0;
     bool use_sieve_lm_head = false, no_think = false;
     SpecMode spec_mode = SpecMode::NONE;
 };

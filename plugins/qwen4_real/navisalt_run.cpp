@@ -45,6 +45,12 @@ int main(int argc, char **argv) try {
             number(gen);
         else if (flag == "--temp")
             number(temp);
+        else if (flag == "--top-p")
+            number(cfg.top_p);
+        else if (flag == "--top-k")
+            number(cfg.top_k);
+        else if (flag == "--seed")
+            number(cfg.seed);
         else if (flag == "--max-seq")
             number(cfg.max_seq);
         else if (flag == "--reserve-mib")
@@ -63,8 +69,8 @@ int main(int argc, char **argv) try {
     if (cfg.model_dir.empty() || prompt.empty())
         throw std::invalid_argument(
             "Usage: navisalt_run --model DIR (--prompt TEXT | --prompt-file PATH) [--mtp | --sam-only | "
-            "--no-spec] [--token-ids FILE] [--gen N] [--temp T] [--raw] [--no-think] [--sieve] "
-            "[--threads N] [--max-seq N] [--reserve-mib N]");
+            "--no-spec] [--token-ids FILE] [--gen N] [--temp T] [--top-p P] [--top-k K] [--seed S] "
+            "[--raw] [--no-think] [--sieve] [--threads N] [--max-seq N] [--reserve-mib N]");
     Qwen4RealRuntime rt(cfg);
     RealRunStats s;
     rt.generate(prompt, gen, temp, raw, nullptr, &s, true);
