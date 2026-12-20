@@ -773,6 +773,11 @@ Qwen4RealRuntime::Qwen4RealRuntime(const RealRunConfig &cfg) : impl(std::make_un
 Qwen4RealRuntime::~Qwen4RealRuntime() = default;
 void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp, bool raw, std::string *out,
                                 RealRunStats *stats, bool stream) {
+    generate(prompt, count, temp, raw, out, stats, stream, {});
+}
+void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp, bool raw, std::string *out,
+                                RealRunStats *stats, bool stream,
+                                const std::function<bool(const std::string &)> &on_piece) {
     auto &r = *impl;
     require(count > 0 && temp >= 0 && std::isfinite(temp), "Invalid generation parameters");
     require(r.cfg.top_p >= 0.f && r.cfg.top_p <= 1.f && r.cfg.top_k >= 0, "Invalid top_p/top_k");
@@ -818,6 +823,8 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     int next = r.predict(temp, last, false);
     s.prefill_ms = elapsed(start);
     s.prefill_tok_s = 1000 * s.prefill_tokens / s.prefill_ms;
+    if (stats)
+        stats->prefill_tokens = s.prefill_tokens;
     auto stop = [&](int id) { return id == end || id == eot || id == r.tokenizer.eos_id; };
     auto emit = [&](int id) {
         if (stats)
@@ -829,10 +836,15 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
             fwrite(piece.data(), 1, piece.size(), stdout);
             fflush(stdout);
         }
+        return !on_piece || on_piece(piece);
     };
     int emitted = 0;
+    bool aborted = false;
     while (emitted < count && !stop(next)) {
-        emit(next);
+        if (!emit(next)) {
+            aborted = true;
+            break;
+        }
         if (++emitted == count)
             break;
         start = Clock::now();
@@ -901,9 +913,15 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         s.best_tok_s = std::max(s.best_tok_s, 1000 * kept / ms);
         s.decode_ms += ms;
         s.decode_tokens += kept;
-        for (int j = 0; j < accepted; j++)
-            emit(target[j]);
+        for (int j = 0; j < accepted; j++) {
+            if (!emit(target[j])) {
+                aborted = true;
+                break;
+            }
+        }
         emitted += accepted;
+        if (aborted)
+            break;
     }
     auto &t = controller.telemetry;
     s.spec_steps = t.total_steps;

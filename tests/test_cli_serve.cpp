@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <string>
@@ -15,6 +16,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -162,6 +164,70 @@ void stop_child(pid_t pid) {
     ::waitpid(pid, &status, 0);
 }
 
+int expect_cli_error(const char* label, const std::vector<std::string>& args,
+                     const std::string& expected) {
+    int pipefd[2];
+    if (::pipe(pipefd) != 0) return fail("pipe failed");
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        return fail("fork failed");
+    }
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        if (::dup2(pipefd[1], STDERR_FILENO) < 0) _exit(127);
+        ::close(pipefd[1]);
+        const int devnull = ::open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            ::dup2(devnull, STDOUT_FILENO);
+            ::close(devnull);
+        }
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>(NAVISALT_BIN));
+        for (const std::string& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+        argv.push_back(nullptr);
+        ::execv(NAVISALT_BIN, argv.data());
+        _exit(127);
+    }
+    ::close(pipefd[1]);
+    int status = 0;
+    if (!wait_for_exit(pid, &status, 5000)) {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+        ::close(pipefd[0]);
+        std::fprintf(stderr, "FAIL: %s did not exit\n", label);
+        return 1;
+    }
+    std::string err;
+    char buf[256];
+    for (;;) {
+        const ssize_t n = ::read(pipefd[0], buf, sizeof(buf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        err.append(buf, static_cast<size_t>(n));
+    }
+    ::close(pipefd[0]);
+    if (WIFSIGNALED(status)) {
+        std::fprintf(stderr, "FAIL: %s died from signal %d\n", label, WTERMSIG(status));
+        return 1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 1) {
+        std::fprintf(stderr, "FAIL: %s exit status %d (expected 1)\n", label,
+                     WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return 1;
+    }
+    if (!contains(err, "error:") || !contains(err, expected)) {
+        std::fprintf(stderr, "FAIL: %s stderr: %s\n", label, err.c_str());
+        return 1;
+    }
+    std::printf("PASS: CLI rejects %s\n", label);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -178,7 +244,7 @@ int main() {
         if (::dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(127);
         ::close(pipefd[1]);
         ::execl(NAVISALT_BIN, NAVISALT_BIN, "serve", "--host", "127.0.0.1", "--port", "0",
-                "--max-slots", "2", static_cast<char*>(nullptr));
+                "--max-slots", "1", static_cast<char*>(nullptr));
         _exit(127);
     }
     ::close(pipefd[1]);
@@ -260,6 +326,94 @@ int main() {
         std::printf("PASS: POST /v1/chat/completions stream=false %s\n", body.c_str());
     }
 
+    {
+        const std::string req_body =
+            R"({"model":"navisalt-qwen4-35b-a3b","messages":[{"role":"user","content":"hello stream"}],"max_tokens":32,"stream":true})";
+        if (!raw_request(port, post_request("/v1/chat/completions", req_body), resp)) {
+            stop_child(pid);
+            return fail("streaming chat completion request failed");
+        }
+        if (status_of(resp) != 200) {
+            stop_child(pid);
+            return fail("streaming chat completion status not 200");
+        }
+        if (!contains(resp, "Content-Type: text/event-stream")) {
+            stop_child(pid);
+            return fail("streaming chat completion missing SSE content type");
+        }
+        if (!contains(resp, "\"delta\":{\"content\":\"navisalt Phase 4 HTTP/scheduler loop")) {
+            stop_child(pid);
+            return fail("streaming chat completion missing first streamed delta");
+        }
+        if (!contains(resp, "\"delta\":{\"content\":\"Trained-weight generation")) {
+            stop_child(pid);
+            return fail("streaming chat completion missing second streamed delta");
+        }
+        if (!contains(resp, "\"finish_reason\":\"stop\"")) {
+            stop_child(pid);
+            return fail("streaming chat completion missing finish_reason");
+        }
+        if (!contains(resp, "data: [DONE]\n\n")) {
+            stop_child(pid);
+            return fail("streaming chat completion missing [DONE]");
+        }
+        std::printf("PASS: POST /v1/chat/completions stream=true SSE deltas + [DONE]\n");
+    }
+
+    {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            stop_child(pid);
+            return fail("abort test socket failed");
+        }
+        struct linger lg {};
+        lg.l_onoff = 1;
+        lg.l_linger = 0;
+        ::setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+        struct sockaddr_in addr {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            stop_child(pid);
+            return fail("abort test connect failed");
+        }
+        const std::string req_body =
+            R"({"model":"navisalt-qwen4-35b-a3b","messages":[{"role":"user","content":"abort me"}],"max_tokens":32,"stream":true})";
+        if (!send_all(fd, post_request("/v1/chat/completions", req_body))) {
+            ::close(fd);
+            stop_child(pid);
+            return fail("abort test send failed");
+        }
+        char buf[128];
+        (void)::recv(fd, buf, sizeof(buf), 0);
+        ::close(fd);
+
+        bool recovered = false;
+        for (int attempt = 0; attempt < 20 && !recovered; ++attempt) {
+            struct timespec ts {};
+            ts.tv_sec = 0;
+            ts.tv_nsec = 20 * 1000 * 1000;
+            ::nanosleep(&ts, nullptr);
+            if (raw_request(port, get_request("/health"), resp) && status_of(resp) == 200) {
+                recovered = true;
+            }
+        }
+        if (!recovered) {
+            stop_child(pid);
+            return fail("serve did not recover after aborted stream");
+        }
+        const std::string req_body2 =
+            R"({"model":"navisalt-qwen4-35b-a3b","messages":[{"role":"user","content":"after abort"}],"max_tokens":4,"stream":false})";
+        if (!raw_request(port, post_request("/v1/chat/completions", req_body2), resp) ||
+            status_of(resp) != 200) {
+            stop_child(pid);
+            return fail("slot not released after aborted stream");
+        }
+        std::printf("PASS: aborted stream releases slot for next request\n");
+    }
+
     if (::kill(pid, SIGTERM) != 0) {
         stop_child(pid);
         return fail("failed to send SIGTERM");
@@ -274,6 +428,33 @@ int main() {
         return fail("serve exit code not 0 after SIGTERM");
     }
     std::printf("PASS: serve exited cleanly with code 0 after SIGTERM\n");
+
+    struct BadCliArg {
+        const char* label;
+        std::vector<std::string> args;
+        const char* expected;
+    };
+    const std::vector<BadCliArg> bad_cases = {
+        {"serve --port abc", {"serve", "--port", "abc"}, "--port"},
+        {"serve --port -1", {"serve", "--port", "-1"}, "--port"},
+        {"serve --port 65536", {"serve", "--port", "65536"}, "--port"},
+        {"serve --port missing value", {"serve", "--port"}, "--port"},
+        {"serve --max-slots 0", {"serve", "--max-slots", "0"}, "--max-slots"},
+        {"serve --max-slots 2x", {"serve", "--max-slots", "2x"}, "--max-slots"},
+        {"serve --max-queue -1", {"serve", "--max-queue", "-1"}, "--max-queue"},
+        {"serve --max-queue junk", {"serve", "--max-queue", "junk"}, "--max-queue"},
+        {"serve --kv-blocks 0", {"serve", "--kv-blocks", "0"}, "--kv-blocks"},
+        {"serve --max-seq 0", {"serve", "--max-seq", "0"}, "--max-seq"},
+        {"serve --reserve-mib -1", {"serve", "--reserve-mib", "-1"}, "--reserve-mib"},
+        {"serve --threads 0", {"serve", "--threads", "0"}, "--threads"},
+        {"serve --threads 257", {"serve", "--threads", "257"}, "--threads"},
+        {"calibrate --reserve-mib abc", {"calibrate", "--reserve-mib", "abc"}, "--reserve-mib"},
+        {"calibrate --reserve-mib -1", {"calibrate", "--reserve-mib", "-1"}, "--reserve-mib"},
+    };
+    for (const BadCliArg& c : bad_cases) {
+        if (expect_cli_error(c.label, c.args, c.expected) != 0) return 1;
+    }
+    std::printf("PASS: CLI rejects invalid numeric arguments with exit 1\n");
 
     const navisalt::ProcessMemStats mem = navisalt::probe_process_mem();
     std::printf("PASS: test_cli_serve (VmRSS=%llu kB, VmSwap=%llu kB)\n",
