@@ -340,9 +340,20 @@ int main() {
     if (!test_fwht()) ok = false;
 
     namespace fs = std::filesystem;
-    const fs::path cache_path =
-        "/home/kurosaki/models/Qwen4-35B-A3B/AD-Q4_K_M/"
+    fs::path root;
+    if (const char* override_dir = std::getenv("NAVISALT_MODEL_DIR");
+        override_dir && *override_dir) {
+        root = override_dir;
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        root = fs::path(home) / "models/Qwen4-35B-A3B";
+    }
+    const fs::path cache_path = root / "AD-Q4_K_M" /
         "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache";
+    std::error_code ec;
+    if (root.empty() || !fs::exists(cache_path, ec)) {
+        std::printf("SKIP: model cache not present: %s\n", cache_path.string().c_str());
+        return ok ? 77 : 1;
+    }
 
     navisalt::qwen4::TieredV2Cache cache;
     std::string err;

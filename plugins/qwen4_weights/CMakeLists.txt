@@ -14,3 +14,4 @@ target_link_libraries(test_qwen4_weights_loader PRIVATE
 set_target_properties(test_qwen4_weights_loader PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 add_test(NAME test_qwen4_weights_loader COMMAND test_qwen4_weights_loader)
+set_tests_properties(test_qwen4_weights_loader PROPERTIES SKIP_RETURN_CODE 77)

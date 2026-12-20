@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -365,10 +366,26 @@ int main() {
     if (!test_ple_metadata_validation()) return 1;
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path root("/home/kurosaki/models/Qwen4-35B-A3B/");
-    if (!fs::exists(root, ec)) {
-        std::printf("SKIP: model root not present: %s\n", root.c_str());
-        return 0;
+    fs::path root;
+    if (const char* override_dir = std::getenv("NAVISALT_MODEL_DIR");
+        override_dir && *override_dir) {
+        root = override_dir;
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        root = fs::path(home) / "models/Qwen4-35B-A3B";
+    }
+    if (root.empty() || !fs::exists(root, ec)) {
+        std::printf("SKIP: model root not present: %s\n", root.string().c_str());
+        return 77;
+    }
+    const fs::path gguf_path = root / "AD-Q4_K_M" /
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf";
+    const fs::path cache_path = root / "AD-Q4_K_M" /
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache";
+    const fs::path engram_path = root / "engram" / "Qwen4-35B-A3B-engram-Q8_0.gguf_file";
+    if (!fs::exists(gguf_path, ec) || !fs::exists(cache_path, ec) ||
+        !fs::exists(engram_path, ec)) {
+        std::printf("SKIP: model files not present under: %s\n", root.string().c_str());
+        return 77;
     }
 
     Qwen4WeightManifest manifest;

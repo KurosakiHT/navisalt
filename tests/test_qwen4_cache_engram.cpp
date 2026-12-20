@@ -506,8 +506,15 @@ int main() {
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path root("/home/kurosaki/models/Qwen4-35B-A3B/");
-    if (fs::exists(root, ec)) {
+    bool skipped_model = false;
+    fs::path root;
+    if (const char* override_dir = std::getenv("NAVISALT_MODEL_DIR");
+        override_dir && *override_dir) {
+        root = override_dir;
+    } else if (const char* home = std::getenv("HOME"); home && *home) {
+        root = fs::path(home) / "models/Qwen4-35B-A3B";
+    }
+    if (!root.empty() && fs::exists(root, ec)) {
         const fs::path cache_path = root / "AD-Q4_K_M" /
             "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache";
         const fs::path engram_path = root / "engram" / "Qwen4-35B-A3B-engram-Q8_0.gguf_file";
@@ -517,20 +524,24 @@ int main() {
         if (fs::exists(cache_path, ec)) {
             if (!test_real_cache(cache_path.string())) ok = false;
         } else {
-            std::printf("SKIP: cache file not present: %s\n", cache_path.c_str());
+            std::printf("SKIP: cache file not present: %s\n", cache_path.string().c_str());
+            skipped_model = true;
         }
         if (fs::exists(engram_path, ec)) {
             if (!test_real_engram(engram_path.string())) ok = false;
         } else {
-            std::printf("SKIP: engram file not present: %s\n", engram_path.c_str());
+            std::printf("SKIP: engram file not present: %s\n", engram_path.string().c_str());
+            skipped_model = true;
         }
         if (fs::exists(gguf_path, ec)) {
             if (!test_real_tokenizer(gguf_path.string())) ok = false;
         } else {
-            std::printf("SKIP: GGUF file not present: %s\n", gguf_path.c_str());
+            std::printf("SKIP: GGUF file not present: %s\n", gguf_path.string().c_str());
+            skipped_model = true;
         }
     } else {
-        std::printf("SKIP: model root not present: %s\n", root.c_str());
+        std::printf("SKIP: model root not present: %s\n", root.string().c_str());
+        skipped_model = true;
     }
 
     const auto mem = navisalt::probe_process_mem();
@@ -542,6 +553,14 @@ int main() {
                      static_cast<unsigned long long>(mem.vm_swap_kb));
         ok = false;
     }
-    std::printf("%s: test_qwen4_cache_engram\n", ok ? "PASS" : "FAIL");
-    return ok ? 0 : 1;
+    if (!ok) {
+        std::printf("FAIL: test_qwen4_cache_engram\n");
+        return 1;
+    }
+    if (skipped_model) {
+        std::printf("SKIP: test_qwen4_cache_engram (synthetic checks passed; model files missing)\n");
+        return 77;
+    }
+    std::printf("PASS: test_qwen4_cache_engram\n");
+    return 0;
 }

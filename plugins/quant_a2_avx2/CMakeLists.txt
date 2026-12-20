@@ -22,3 +22,4 @@ set_target_properties(test_quant_a2_avx2 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
 add_test(NAME test_quant_a2_avx2 COMMAND test_quant_a2_avx2)
+set_tests_properties(test_quant_a2_avx2 PROPERTIES SKIP_RETURN_CODE 77)

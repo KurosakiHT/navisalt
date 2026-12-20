@@ -15,11 +15,19 @@ void memory(const LayerBucketProfile &p) {
 }
 int main() try {
   EngineConfig c;
-  if (auto home = std::getenv("HOME")) {
-    auto dir = std::filesystem::path(home) / "models/Qwen4-35B-A3B";
-    if (std::filesystem::exists(dir))
-      c.model_dir = dir.string();
+  std::filesystem::path dir;
+  if (const char *override_dir = std::getenv("NAVISALT_MODEL_DIR");
+      override_dir && *override_dir) {
+    dir = override_dir;
+  } else if (auto home = std::getenv("HOME"); home && *home) {
+    dir = std::filesystem::path(home) / "models/Qwen4-35B-A3B";
   }
+  std::error_code ec;
+  if (!dir.empty() &&
+      std::filesystem::exists(dir / "AD-Q4_K_M/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf", ec) &&
+      std::filesystem::exists(dir / "AD-Q4_K_M/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache", ec) &&
+      std::filesystem::exists(dir / "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", ec))
+    c.model_dir = dir.string();
   Qwen4Engine engine(c);
   LayerBucketProfile p;
   double best;
