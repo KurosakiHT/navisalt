@@ -13,9 +13,16 @@ struct Workspace {
     Group act[512];
     int ids[256];
     float prob[NAVISALT_A2_BATCH * 9];
-    float gu[256 * 1024], down[256 * 2048];
-    float sparse[NAVISALT_A2_BATCH * 16 * A2Scores];
-    float sparse_q[NAVISALT_A2_BATCH * 16 * 256];
+    // Verification needs one contiguous logits array after the last layer.
+    // Earlier kernels use disjoint slices of that same array.
+    static constexpr size_t DownOffset = 256 * 1024;
+    static constexpr size_t ScoresOffset = DownOffset + 256 * 2048;
+    static constexpr size_t QueryOffset = ScoresOffset + NAVISALT_A2_BATCH * 16 * A2Scores;
+    static constexpr size_t Capacity = QueryOffset + NAVISALT_A2_BATCH * 16 * 256;
+    float gu[Capacity];
+    float *down() { return gu + DownOffset; }
+    float *sparse() { return gu + ScoresOffset; }
+    float *sparse_q() { return gu + QueryOffset; }
 };
 struct NavisaltHipA2Ctx {
     hipStream_t stream{};
@@ -344,9 +351,9 @@ int navisalt_hip_a2_moe_topk_async(Ctx *c, const float *x, const float *inv, con
     TRY(hipGetLastError());
     prepare<Hidden><<<dim3(2, k), 256, 0, s>>>(t->gu, dn, t->act, down);
     TRY(hipGetLastError());
-    project<true, Down><<<dim3(128, k), 128, 0, s>>>(m, t->act, t->down, 2, stride, ids, bytes);
+    project<true, Down><<<dim3(128, k), 128, 0, s>>>(m, t->act, t->down(), 2, stride, ids, bytes);
     TRY(hipGetLastError());
-    reduce<<<8, 256, 0, s>>>(t->down, w, y, k);
+    reduce<<<8, 256, 0, s>>>(t->down(), w, y, k);
     return hipGetLastError();
 }
 int navisalt_hip_a2_q8_0_gemv_async(Ctx *c, const void *m, const float *x, float *y, int rows, int cols) {
@@ -376,10 +383,8 @@ int navisalt_hip_a2_q8_0_gemv_batch_async(Ctx *c, const void *m, const float *x,
     return hipGetLastError();
 }
 float *navisalt_hip_a2_batch_scratch(Ctx *c, size_t *floats) {
-    constexpr size_t capacity =
-        256 * 1024 + 256 * 2048 + NAVISALT_A2_BATCH * 16 * A2Scores + NAVISALT_A2_BATCH * 16 * 256;
     if (floats)
-        *floats = capacity;
+        *floats = c ? Workspace::Capacity : 0;
     return c ? c->w->gu : nullptr;
 }
 int navisalt_hip_a2_hc_async(Ctx *c, const float *x, const void *down, const void *up, const void *inj,
@@ -392,9 +397,9 @@ int navisalt_hip_a2_hc_async(Ctx *c, const float *x, const void *down, const voi
     TRY(hipGetLastError());
     prepare<LowRank><<<1, 256, 0, c->stream>>>(t->gu, nullptr, t->act, su);
     TRY(hipGetLastError());
-    project<true, Dense><<<512, 128, 0, c->stream>>>(static_cast<const uint8_t *>(up), t->act, t->down, 1);
+    project<true, Dense><<<512, 128, 0, c->stream>>>(static_cast<const uint8_t *>(up), t->act, t->down(), 1);
     TRY(hipGetLastError());
-    mix<<<8, 256, 0, c->stream>>>(x, t->down, y);
+    mix<<<8, 256, 0, c->stream>>>(x, t->down(), y);
     return hipGetLastError();
 }
 
@@ -526,9 +531,9 @@ int navisalt_a2_mix(Ctx *c, A2Mixer h, const float *res, float *x, float *inj, f
     auto s = c->stream;
     auto w = c->w;
     normalize<<<dim3(4, n), 256, 0, s>>>(res, h.weight, w->gu, eps);
-    rows_q8<H, 256, true><<<dim3(inj ? 260 : 256, n), 256, 0, s>>>(h.down, w->gu, w->down, inj);
-    auto gate = w->down + 256 * n;
-    rows_q8<256, 32><<<dim3(H, n), 32, 0, s>>>(h.up, w->down, gate);
+    rows_q8<H, 256, true><<<dim3(inj ? 260 : 256, n), 256, 0, s>>>(h.down, w->gu, w->down(), inj);
+    auto gate = w->down() + 256 * n;
+    rows_q8<256, 32><<<dim3(H, n), 32, 0, s>>>(h.up, w->down(), gate);
     hc_gate<<<dim3(8, n), 256, 0, s>>>(w->gu, gate, x);
     return hipGetLastError();
 }
@@ -564,8 +569,8 @@ int navisalt_a2_moe(Ctx *c, A2Experts e, const float *x, float *res, const float
     prepare<Routed>
         <<<dim3(2, n * 9), 256, 0, s>>>(w->gu, e.expert_dn, w->act, seed + 2, true, 0, e.shared_dn);
     project<true, Down, true>
-        <<<dim3(128, n * 9), 128, 0, s>>>(e.hot, w->act, w->down, 2, e.stride, w->ids, bytes, e);
-    add_output<true><<<dim3(8, n), 256, 0, s>>>(res, w->down, inj, w->prob);
+        <<<dim3(128, n * 9), 128, 0, s>>>(e.hot, w->act, w->down(), 2, e.stride, w->ids, bytes, e);
+    add_output<true><<<dim3(8, n), 256, 0, s>>>(res, w->down(), inj, w->prob);
     return hipGetLastError();
 }
 
@@ -1097,8 +1102,8 @@ int navisalt_a2_ple(Ctx *c, A2Ple l, const float *emb, float *res, float eps, in
         return hipErrorInvalidValue;
     auto w = c->w;
     rows_q8<D, 32><<<dim3(H, n), 32, 0, c->stream>>>(l.key, emb, w->gu);
-    rows_q8<D, 32><<<dim3(D, n), 32, 0, c->stream>>>(l.value, emb, w->down);
-    ple_gate<<<4, 256, 0, c->stream>>>(l, res, w->gu, w->down, eps, pos, n);
+    rows_q8<D, 32><<<dim3(D, n), 32, 0, c->stream>>>(l.value, emb, w->down());
+    ple_gate<<<4, 256, 0, c->stream>>>(l, res, w->gu, w->down(), eps, pos, n);
     return hipGetLastError();
 }
 int navisalt_a2_argmax(Ctx *c, const float *scores, int *token) {
@@ -1122,8 +1127,8 @@ int navisalt_a2_indexed_attention(Ctx *c, A2Index idx, const float *mixed, A2KV 
     index_score<<<dim3((pos + n + 31) / 32, n), 256, 0, s>>>(idx, pos);
     index_select<<<n, 256, 0, s>>>(idx, pos);
     kv_pack<<<dim3(2, n), 256, 0, s>>>(kv, kn, p, eps, theta, pos);
-    auto scores = c->w->sparse;
-    auto qbuf = c->w->sparse_q;
+    auto scores = c->w->sparse();
+    auto qbuf = c->w->sparse_q();
     sparse_query<<<dim3(16, n), 256, 0, s>>>(qn, p, qbuf, eps, theta, pos);
     sparse_scores<<<dim3(kSparseSplits, 2, n), 256, 0, s>>>(kv, qbuf, scores, idx.selected, pos);
     sparse_softmax<<<dim3(16, n), 256, 0, s>>>(kv, scores, idx.selected, pos);
