@@ -12,6 +12,7 @@
 #endif
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -50,6 +52,32 @@ std::string default_plugin_dir(const char* argv0) {
     }
     if (fs::exists("build/plugins", ec)) return "build/plugins";
     return "plugins";
+}
+
+bool parse_i64(const std::string& text, int64_t min, int64_t max, int64_t& out) {
+    if (text.empty()) return false;
+    int64_t value = 0;
+    const char* end = text.data() + text.size();
+    const auto res = std::from_chars(text.data(), end, value);
+    if (res.ec != std::errc{} || res.ptr != end || value < min || value > max) return false;
+    out = value;
+    return true;
+}
+
+bool parse_u64(const std::string& text, uint64_t max, uint64_t& out) {
+    if (text.empty() || text[0] == '-') return false;
+    uint64_t value = 0;
+    const char* end = text.data() + text.size();
+    const auto res = std::from_chars(text.data(), end, value);
+    if (res.ec != std::errc{} || res.ptr != end || value > max) return false;
+    out = value;
+    return true;
+}
+
+int invalid_arg(const std::string& flag, const std::string& value, const char* expected) {
+    std::cerr << "error: invalid value for " << flag << ": '" << value << "' (expected " << expected
+              << ")\n";
+    return 1;
 }
 
 std::string expand_home(const std::string& p) {
@@ -333,33 +361,54 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 
+        bool slot_done = false;
+        auto complete_slot = [&]() {
+            if (slot_done) return;
+            slot_done = true;
+            std::lock_guard<std::mutex> lock(serve_mu);
+            scheduler.complete_slot(slot.slot_id, tick++, false);
+        };
+        struct SlotFinish {
+            std::function<void()> fn;
+            ~SlotFinish() { fn(); }
+        } slot_finish{complete_slot};
+
         bool ok = true;
 #ifdef NAVISALT_HAS_QWEN4_REAL
         if (real_runtime) {
             std::string generated;
             navisalt::qwen4::RealRunStats stats;
             const int n_predict = req.max_tokens > 0 ? req.max_tokens : 1;
+            int produced = 0;
+            bool aborted = false;
             {
                 std::lock_guard<std::mutex> runtime_lock(runtime_mu);
                 try {
-                    real_runtime->generate(req.prompt, n_predict, req.temperature, false, &generated,
-                                           &stats, false);
+                    real_runtime->generate(
+                        req.prompt, n_predict, req.temperature, false, &generated, &stats, false,
+                        [&](const std::string& piece) -> bool {
+                            ++produced;
+                            navisalt::GenerationChunk chunk;
+                            chunk.text = piece;
+                            chunk.prompt_tokens =
+                                stats.prefill_tokens > 0 ? stats.prefill_tokens : prompt_tokens;
+                            chunk.completion_tokens = produced;
+                            chunk.stop_reason = "stop";
+                            if (emit && !emit(chunk)) {
+                                aborted = true;
+                                return false;
+                            }
+                            return true;
+                        });
                 } catch (const std::exception& e) {
                     std::cerr << "error: real generation failed: " << e.what() << "\n";
-                    scheduler.complete_slot(slot.slot_id, tick++, false);
                     return false;
                 }
             }
             const int prompt_tok = stats.prefill_tokens > 0 ? stats.prefill_tokens : prompt_tokens;
-            const int completion_tok = generated.empty() ? 0 : stats.decode_tokens + 1;
-            if (!generated.empty()) {
-                navisalt::GenerationChunk chunk;
-                chunk.text = generated;
-                chunk.prompt_tokens = prompt_tok;
-                chunk.completion_tokens = completion_tok;
-                chunk.stop_reason = "stop";
-                ok = !emit || emit(chunk);
-            }
+            const int completion_tok =
+                produced > 0 ? produced : (generated.empty() ? 0 : stats.decode_tokens + 1);
+            ok = !aborted;
             if (ok) {
                 navisalt::GenerationChunk last;
                 last.done = true;
@@ -368,7 +417,6 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                 last.stop_reason = "stop";
                 ok = !emit || emit(last);
             }
-            scheduler.complete_slot(slot.slot_id, tick++, false);
             return ok;
         }
 #endif
@@ -398,7 +446,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
             ok = !emit || emit(last);
         }
 
-        scheduler.complete_slot(slot.slot_id, tick++, false);
+        complete_slot();
         return ok;
     };
 
@@ -479,10 +527,18 @@ int main(int argc, char** argv) {
     if (cmd == "calibrate") {
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--plugin-dir" && i + 1 < argc) plugin_dir = argv[++i];
-            else if (arg == "--model" && i + 1 < argc) model_dir = argv[++i];
-            else if (arg == "--reserve-mib" && i + 1 < argc) reserve_mib = std::stoull(argv[++i]);
-            else if (arg == "--out" && i + 1 < argc) out_path = argv[++i];
+            if (arg == "--plugin-dir" || arg == "--model" || arg == "--reserve-mib" || arg == "--out") {
+                if (i + 1 >= argc) {
+                    std::cerr << "error: missing value for " << arg << "\n";
+                    return 1;
+                }
+                const std::string val = argv[++i];
+                if (arg == "--plugin-dir") plugin_dir = val;
+                else if (arg == "--model") model_dir = val;
+                else if (arg == "--out") out_path = val;
+                else if (!parse_u64(val, std::numeric_limits<uint64_t>::max(), reserve_mib))
+                    return invalid_arg(arg, val, "non-negative integer");
+            }
         }
         return cmd_calibrate(plugin_dir, model_dir, reserve_mib, out_path);
     }
@@ -510,20 +566,69 @@ int main(int argc, char** argv) {
         kv_cfg.total_blocks = 256;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--host" && i + 1 < argc) host = argv[++i];
-            else if (arg == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
-            else if (arg == "--model" && i + 1 < argc) serve_model_dir = argv[++i];
-            else if (arg == "--max-slots" && i + 1 < argc) max_slots = std::stoi(argv[++i]);
-            else if (arg == "--max-queue" && i + 1 < argc)
-                max_queue = static_cast<size_t>(std::stoull(argv[++i]));
-            else if (arg == "--kv-blocks" && i + 1 < argc)
-                kv_cfg.total_blocks = std::stoi(argv[++i]);
-            else if (arg == "--max-seq" && i + 1 < argc) max_seq = std::stoi(argv[++i]);
-            else if (arg == "--reserve-mib" && i + 1 < argc) reserve_mib = std::stoi(argv[++i]);
-            else if (arg == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);
-            else if (arg == "--api-key" && i + 1 < argc) api_key = argv[++i];
-            else if (arg == "--no-think") no_think = true;
-            else if (arg == "--sieve") use_sieve = true;
+            auto take_string = [&](std::string& dst) -> bool {
+                if (i + 1 >= argc) {
+                    std::cerr << "error: missing value for " << arg << "\n";
+                    return false;
+                }
+                dst = argv[++i];
+                return true;
+            };
+            auto take_int = [&](int& dst, int64_t lo, int64_t hi, const char* expected) -> bool {
+                if (i + 1 >= argc) {
+                    std::cerr << "error: missing value for " << arg << "\n";
+                    return false;
+                }
+                const std::string val = argv[++i];
+                int64_t parsed = 0;
+                if (!parse_i64(val, lo, hi, parsed)) {
+                    invalid_arg(arg, val, expected);
+                    return false;
+                }
+                dst = static_cast<int>(parsed);
+                return true;
+            };
+            auto take_size = [&](size_t& dst, const char* expected) -> bool {
+                if (i + 1 >= argc) {
+                    std::cerr << "error: missing value for " << arg << "\n";
+                    return false;
+                }
+                const std::string val = argv[++i];
+                uint64_t parsed = 0;
+                if (!parse_u64(val, static_cast<uint64_t>(std::numeric_limits<size_t>::max()),
+                               parsed)) {
+                    invalid_arg(arg, val, expected);
+                    return false;
+                }
+                dst = static_cast<size_t>(parsed);
+                return true;
+            };
+            if (arg == "--host") {
+                if (!take_string(host)) return 1;
+            } else if (arg == "--port") {
+                if (!take_int(port, 0, 65535, "0..65535")) return 1;
+            } else if (arg == "--model") {
+                if (!take_string(serve_model_dir)) return 1;
+            } else if (arg == "--max-slots") {
+                if (!take_int(max_slots, 1, std::numeric_limits<int>::max(), ">= 1")) return 1;
+            } else if (arg == "--max-queue") {
+                if (!take_size(max_queue, "non-negative integer")) return 1;
+            } else if (arg == "--kv-blocks") {
+                if (!take_int(kv_cfg.total_blocks, 1, std::numeric_limits<int>::max(), ">= 1"))
+                    return 1;
+            } else if (arg == "--max-seq") {
+                if (!take_int(max_seq, 1, std::numeric_limits<int>::max(), ">= 1")) return 1;
+            } else if (arg == "--reserve-mib") {
+                if (!take_int(reserve_mib, 0, std::numeric_limits<int>::max(), ">= 0")) return 1;
+            } else if (arg == "--threads") {
+                if (!take_int(threads, 1, 256, "1..256")) return 1;
+            } else if (arg == "--api-key") {
+                if (!take_string(api_key)) return 1;
+            } else if (arg == "--no-think") {
+                no_think = true;
+            } else if (arg == "--sieve") {
+                use_sieve = true;
+            }
         }
         return cmd_serve(host, port, serve_model_dir, max_slots, max_queue, kv_cfg, max_seq,
                          reserve_mib, threads, no_think, use_sieve, api_key);

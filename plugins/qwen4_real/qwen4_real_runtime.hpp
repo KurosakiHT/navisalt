@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,6 +34,10 @@ class Qwen4RealRuntime {
     ~Qwen4RealRuntime();
     void generate(const std::string &prompt, int max_new_tokens, float temp, bool raw_prompt,
                   std::string *out_text, RealRunStats *stats, bool stream_stdout);
+    // Calls on_piece after each decoded token. Returning false aborts generation.
+    void generate(const std::string &prompt, int max_new_tokens, float temp, bool raw_prompt,
+                  std::string *out_text, RealRunStats *stats, bool stream_stdout,
+                  const std::function<bool(const std::string &)> &on_piece);
 
   private:
     struct Impl;
