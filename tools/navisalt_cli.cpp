@@ -1,18 +1,35 @@
+#include "http_server.hpp"
+#include "kv_pool.hpp"
+#include "slot_scheduler.hpp"
+
 #include "navisalt/calibrator.hpp"
 #include "navisalt/gguf_reader.hpp"
 #include "navisalt/hardware_probe.hpp"
 #include "navisalt/plugin_registry.hpp"
 
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
+
+std::atomic<bool> g_serve_stop{false};
+
+void serve_signal_handler(int) {
+    g_serve_stop.store(true, std::memory_order_relaxed);
+}
 
 std::string default_plugin_dir(const char* argv0) {
     namespace fs = std::filesystem;
@@ -56,7 +73,8 @@ void print_usage() {
     std::cout << "Usage:\n"
               << "  navisalt info [--plugin-dir <dir>]\n"
               << "  navisalt calibrate [--plugin-dir <dir>] [--model <dir>] [--reserve-mib <N>] [--out <file>]\n"
-              << "  navisalt inspect-model <path-to-gguf-or-dir>\n";
+              << "  navisalt inspect-model <path-to-gguf-or-dir>\n"
+              << "  navisalt serve [--host <ip>] [--port <N>] [--model <dir>] [--max-slots <N>] [--max-queue <N>] [--kv-blocks <N>]\n";
 }
 
 int cmd_info(const std::string& plugin_dir) {
@@ -189,6 +207,127 @@ int inspect_one_gguf(const std::string& path) {
     return 0;
 }
 
+std::string model_id_from_dir(const std::string& model_dir) {
+    const std::string default_id = "navisalt-qwen4-35b-a3b";
+    if (model_dir.empty()) return default_id;
+    std::string s = expand_home(model_dir);
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    const size_t slash = s.find_last_of('/');
+    const std::string name = slash == std::string::npos ? s : s.substr(slash + 1);
+    return name.empty() ? default_id : name;
+}
+
+uint64_t hash_prompt(const std::string& text) {
+    uint64_t h = 1469598103934665603ULL;
+    for (const char ch : text) {
+        h ^= static_cast<unsigned char>(ch);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+int count_tokens(const std::string& text) {
+    int count = 0;
+    bool in_word = false;
+    for (const char c : text) {
+        const bool space = (c == ' ' || c == '\n' || c == '\t' || c == '\r');
+        if (!space && !in_word) {
+            ++count;
+            in_word = true;
+        } else if (space) {
+            in_word = false;
+        }
+    }
+    return count > 0 ? count : 1;
+}
+
+int cmd_serve(const std::string& host, int port, const std::string& model_dir,
+              int max_slots, size_t max_queue, const navisalt::serving::KvPoolConfig& kv_cfg) {
+    const std::string model_id = model_id_from_dir(model_dir);
+    navisalt::serving::Int8KvPool kv_pool(kv_cfg);
+    navisalt::serving::SlotScheduler scheduler(max_slots, max_queue, &kv_pool);
+
+    std::mutex serve_mu;
+    uint64_t next_req_id = 1;
+    uint64_t tick = 1;
+
+    navisalt::GenerateFn gen_fn =
+        [&](const navisalt::ChatRequest& req,
+            const std::function<bool(const navisalt::GenerationChunk&)>& emit) -> bool {
+        std::lock_guard<std::mutex> lock(serve_mu);
+        const int prompt_tokens = count_tokens(req.prompt);
+
+        navisalt::serving::AdmissionRequest admission;
+        admission.req_id = next_req_id++;
+        admission.prompt = req.prompt;
+        admission.max_new_tokens = req.max_tokens > 0 ? req.max_tokens : 1;
+        admission.prompt_tokens = prompt_tokens;
+        admission.enqueued_tick = tick++;
+        admission.prefix_hash = hash_prompt(req.prompt);
+
+        if (!scheduler.submit(admission)) return false;
+        navisalt::serving::RunningSlot slot;
+        if (!scheduler.admit_next(tick++, &slot)) {
+            scheduler.cancel(admission.req_id);
+            return false;
+        }
+
+        const std::string first_text =
+            "navisalt Phase 4 HTTP/scheduler loop response (model=" + model_id +
+            ", slot=" + std::to_string(slot.slot_id) + "). ";
+        const std::string second_text =
+            "Trained-weight generation is not attached yet; this confirms OpenAI/Anthropic "
+            "SSE framing, slot scheduling, and INT8 KV pool allocation/release with " +
+            std::to_string(kv_cfg.total_blocks) + " blocks.";
+        const int completion_tokens = count_tokens(first_text + second_text);
+
+        navisalt::GenerationChunk first;
+        first.text = first_text;
+        first.prompt_tokens = prompt_tokens;
+        first.completion_tokens = completion_tokens;
+        first.stop_reason = "stop";
+        bool ok = !emit || emit(first);
+
+        if (ok) {
+            navisalt::GenerationChunk last;
+            last.text = second_text;
+            last.done = true;
+            last.prompt_tokens = prompt_tokens;
+            last.completion_tokens = completion_tokens;
+            last.stop_reason = "stop";
+            ok = !emit || emit(last);
+        }
+
+        scheduler.complete_slot(slot.slot_id, tick++, false);
+        return ok;
+    };
+
+    navisalt::HttpServer server(host, port, model_id, gen_fn);
+
+    g_serve_stop.store(false, std::memory_order_relaxed);
+    struct sigaction sa {};
+    sa.sa_handler = serve_signal_handler;
+    ::sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    if (::sigaction(SIGINT, &sa, nullptr) != 0 || ::sigaction(SIGTERM, &sa, nullptr) != 0) {
+        std::cerr << "error: failed to install signal handlers\n";
+        return 1;
+    }
+
+    if (!server.start()) {
+        std::cerr << "error: failed to bind http://" << host << ":" << port << "\n";
+        return 1;
+    }
+    std::cout << "navisalt serve listening on http://" << host << ":" << server.bound_port()
+              << std::endl;
+
+    while (!g_serve_stop.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    server.stop();
+    return 0;
+}
+
 int cmd_inspect(const std::string& raw_target) {
     namespace fs = std::filesystem;
     const std::string target = expand_home(raw_target);
@@ -253,6 +392,27 @@ int main(int argc, char** argv) {
             return 1;
         }
         return cmd_inspect(argv[2]);
+    }
+    if (cmd == "serve") {
+        std::string host = "127.0.0.1";
+        int port = 8080;
+        std::string serve_model_dir;
+        int max_slots = 4;
+        size_t max_queue = 64;
+        navisalt::serving::KvPoolConfig kv_cfg;
+        kv_cfg.total_blocks = 256;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--host" && i + 1 < argc) host = argv[++i];
+            else if (arg == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
+            else if (arg == "--model" && i + 1 < argc) serve_model_dir = argv[++i];
+            else if (arg == "--max-slots" && i + 1 < argc) max_slots = std::stoi(argv[++i]);
+            else if (arg == "--max-queue" && i + 1 < argc)
+                max_queue = static_cast<size_t>(std::stoull(argv[++i]));
+            else if (arg == "--kv-blocks" && i + 1 < argc)
+                kv_cfg.total_blocks = std::stoi(argv[++i]);
+        }
+        return cmd_serve(host, port, serve_model_dir, max_slots, max_queue, kv_cfg);
     }
     print_usage();
     return 1;

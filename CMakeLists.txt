@@ -118,3 +118,11 @@ add_subdirectory(plugins/hip_fused)
 add_subdirectory(plugins/serving)
 add_subdirectory(plugins/http_server)
 add_subdirectory(plugins/qwen4_engine)
+
+target_link_libraries(navisalt PRIVATE navisalt_serving navisalt_http_server)
+
+add_executable(test_cli_serve tests/test_cli_serve.cpp)
+target_compile_options(test_cli_serve PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(test_cli_serve PRIVATE navisalt_core pthread)
+target_compile_definitions(test_cli_serve PRIVATE NAVISALT_BIN="$<TARGET_FILE:navisalt>")
+add_test(NAME test_cli_serve COMMAND test_cli_serve)
