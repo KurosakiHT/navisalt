@@ -30,12 +30,32 @@ struct PleConfig {
     std::vector<uint64_t> head_vocab_sizes;
 };
 
+inline bool valid_ple_config(const PleConfig& cfg) noexcept {
+    if (cfg.ngram_size < 2 || cfg.ngram_size > 16) return false;
+    if (cfg.heads_per_ngram == 0) return false;
+    if (cfg.n_heads == 0 || cfg.n_heads > 16) return false;
+    const uint64_t expected_heads =
+        static_cast<uint64_t>(cfg.ngram_size - 1) * static_cast<uint64_t>(cfg.heads_per_ngram);
+    if (expected_heads != static_cast<uint64_t>(cfg.n_heads)) return false;
+    if (cfg.multipliers.size() < static_cast<size_t>(cfg.ngram_size)) return false;
+    if (cfg.head_offsets.size() != static_cast<size_t>(cfg.n_heads)) return false;
+    if (cfg.head_vocab_sizes.size() != static_cast<size_t>(cfg.n_heads)) return false;
+    for (const uint64_t vocab : cfg.head_vocab_sizes) {
+        if (vocab == 0) return false;
+    }
+    return true;
+}
+
 // Matches qwen4_ple_hash_rows: whole previous-context window resets to EOS after
 // an EOS token or before the start of the sequence.
-inline void ple_hash_rows(const PleConfig& cfg,
+inline bool ple_hash_rows(const PleConfig& cfg,
                           const int32_t* token_history,
                           int cur_pos,
                           int32_t* out_rows) noexcept {
+    if (token_history == nullptr || out_rows == nullptr || cur_pos < 0 ||
+        !valid_ple_config(cfg)) {
+        return false;
+    }
     const int n_gram = static_cast<int>(cfg.ngram_size);
     const int per_gram = static_cast<int>(cfg.heads_per_ngram);
     const int64_t eos = static_cast<int64_t>(cfg.eos_token_id);
@@ -63,6 +83,7 @@ inline void ple_hash_rows(const PleConfig& cfg,
             out_rows[hi] = static_cast<int32_t>(row);
         }
     }
+    return true;
 }
 
 namespace detail {

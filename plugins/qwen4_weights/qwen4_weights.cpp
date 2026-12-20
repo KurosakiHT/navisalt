@@ -416,15 +416,48 @@ bool read_ple_config(const GgufReader& gguf, PleConfig* out) {
     }
     const std::string p = arch + ".";
 
+    bool any_ple_meta = false;
+    auto read_scalar = [&](const std::string& key, uint64_t* value) -> int {
+        auto it_u = gguf.kv_u64().find(key);
+        if (it_u != gguf.kv_u64().end()) {
+            *value = it_u->second;
+            any_ple_meta = true;
+            return 1;
+        }
+        auto it_i = gguf.kv_i64().find(key);
+        if (it_i != gguf.kv_i64().end()) {
+            any_ple_meta = true;
+            if (it_i->second < 0) return -1;
+            *value = static_cast<uint64_t>(it_i->second);
+            return 1;
+        }
+        return 0;
+    };
+    auto read_u32_positive = [&](const std::string& key, uint32_t* dst) -> bool {
+        uint64_t tmp = 0;
+        const int state = read_scalar(key, &tmp);
+        if (state < 0) return false;
+        if (state == 0) return true;
+        if (tmp == 0 || tmp > 0xFFFFFFFFULL) return false;
+        *dst = static_cast<uint32_t>(tmp);
+        return true;
+    };
+
     uint64_t tmp = 0;
-    if (kv_u64(gguf, p + "ple.ngram_size", &tmp) && tmp > 0) cfg.ngram_size = static_cast<uint32_t>(tmp);
-    if (kv_u64(gguf, p + "ple.heads_per_ngram", &tmp) && tmp > 0) cfg.heads_per_ngram = static_cast<uint32_t>(tmp);
-    if (kv_u64(gguf, p + "ple.conv_kernel", &tmp) && tmp > 0) cfg.conv_kernel = static_cast<uint32_t>(tmp);
-    if (kv_u64(gguf, p + "ple.eos_token_id", &tmp)) cfg.eos_token_id = static_cast<int32_t>(tmp);
-    if (kv_u64(gguf, p + "embedding_length_per_layer_input", &tmp) && tmp > 0) {
-        cfg.head_dim = static_cast<uint32_t>(tmp);
-    }
-    cfg.n_heads = (cfg.ngram_size - 1U) * cfg.heads_per_ngram;
+    if (!read_u32_positive(p + "ple.ngram_size", &cfg.ngram_size)) return false;
+    if (!read_u32_positive(p + "ple.heads_per_ngram", &cfg.heads_per_ngram)) return false;
+    if (!read_u32_positive(p + "ple.conv_kernel", &cfg.conv_kernel)) return false;
+    if (!read_u32_positive(p + "embedding_length_per_layer_input", &cfg.head_dim)) return false;
+
+    const int eos_state = read_scalar(p + "ple.eos_token_id", &tmp);
+    if (eos_state < 0 || (eos_state > 0 && tmp > 0x7FFFFFFFULL)) return false;
+    if (eos_state > 0) cfg.eos_token_id = static_cast<int32_t>(tmp);
+
+    const uint64_t head_calc =
+        (static_cast<uint64_t>(cfg.ngram_size) - 1ULL) *
+        static_cast<uint64_t>(cfg.heads_per_ngram);
+    if (cfg.ngram_size == 0 || head_calc > 0xFFFFFFFFULL) return false;
+    cfg.n_heads = static_cast<uint32_t>(head_calc);
 
     const std::set<std::string> wanted = {
         p + "ple.layers",
@@ -432,25 +465,39 @@ bool read_ple_config(const GgufReader& gguf, PleConfig* out) {
         p + "ple.head_offsets",
         p + "ple.head_vocab_sizes",
     };
+    if (!gguf.is_open() || gguf.path().empty()) return false;
     std::map<std::string, std::vector<uint64_t>> arrays;
-    if (gguf.is_open() && !gguf.path().empty() &&
-        read_gguf_u64_arrays(gguf.path(), wanted, &arrays)) {
-        auto layers_it = arrays.find(p + "ple.layers");
-        if (layers_it != arrays.end() && !layers_it->second.empty()) {
-            cfg.ple_layer = static_cast<uint32_t>(layers_it->second[0]);
-        }
-        auto mult_it = arrays.find(p + "ple.layer_multipliers");
-        if (mult_it != arrays.end() && mult_it->second.size() >= cfg.ngram_size) {
-            cfg.multipliers = mult_it->second;
-        }
-        auto off_it = arrays.find(p + "ple.head_offsets");
-        auto sz_it = arrays.find(p + "ple.head_vocab_sizes");
-        if (off_it != arrays.end() && sz_it != arrays.end() &&
-            off_it->second.size() == cfg.n_heads && sz_it->second.size() == cfg.n_heads) {
-            cfg.head_offsets = off_it->second;
-            cfg.head_vocab_sizes = sz_it->second;
+    if (!read_gguf_u64_arrays(gguf.path(), wanted, &arrays)) return false;
+    if (!arrays.empty()) any_ple_meta = true;
+
+    auto layers_it = arrays.find(p + "ple.layers");
+    if (layers_it != arrays.end()) {
+        if (layers_it->second.empty() || layers_it->second[0] > 0xFFFFFFFFULL) return false;
+        cfg.ple_layer = static_cast<uint32_t>(layers_it->second[0]);
+    }
+    auto mult_it = arrays.find(p + "ple.layer_multipliers");
+    auto off_it = arrays.find(p + "ple.head_offsets");
+    auto sz_it = arrays.find(p + "ple.head_vocab_sizes");
+    if (any_ple_meta) {
+        if (layers_it == arrays.end() || mult_it == arrays.end() ||
+            off_it == arrays.end() || sz_it == arrays.end()) {
+            return false;
         }
     }
+    if (mult_it != arrays.end()) {
+        if (mult_it->second.size() < cfg.ngram_size) return false;
+        cfg.multipliers = mult_it->second;
+    }
+    if (off_it != arrays.end() || sz_it != arrays.end()) {
+        if (off_it == arrays.end() || sz_it == arrays.end() ||
+            off_it->second.size() != cfg.n_heads ||
+            sz_it->second.size() != cfg.n_heads) {
+            return false;
+        }
+        cfg.head_offsets = off_it->second;
+        cfg.head_vocab_sizes = sz_it->second;
+    }
+    if (!valid_ple_config(cfg)) return false;
     *out = std::move(cfg);
     return true;
 }

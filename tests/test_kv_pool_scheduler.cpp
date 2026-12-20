@@ -15,6 +15,7 @@
 
 namespace {
 
+using navisalt::serving::AdmitStatus;
 using navisalt::serving::AdmissionRequest;
 using navisalt::serving::Int8KvPool;
 using navisalt::serving::KvPoolConfig;
@@ -267,6 +268,105 @@ bool test_prefix_cache_reuse() {
     return true;
 }
 
+bool test_prefix_reuse_cap_and_allocation_failure() {
+    {
+        const KvPoolConfig cfg = small_config(8);
+        Int8KvPool pool(cfg);
+        for (int i = 0; i < 3; ++i) expect(pool.allocate_block(1, 1) >= 0, "alloc cache blocks");
+        expect(pool.mark_slot_idle(1, 0xC0DEULL, 2) == 3, "cache 3 prefix blocks");
+        expect(pool.try_reuse_prefix(0xC0DEULL, 2, 3, 1) == 1,
+               "prefix reuse capped to needed blocks");
+        KvPoolStats st = pool.stats();
+        expect(st.active_blocks == 1 && st.cached_prefix_blocks == 2,
+               "extra cached blocks remain cached after capped reuse");
+        expect(pool.try_reuse_prefix(0xC0DEULL, 2, 4, 8) == 2,
+               "remaining cached prefix blocks can be reused later");
+        st = pool.stats();
+        expect(st.active_blocks == 3 && st.cached_prefix_blocks == 0,
+               "uncached remainder moved to active slot");
+        expect(pool.release_slot(2) == 3, "release capped reuse slot");
+        expect(pool.try_reuse_prefix(0xC0DEULL, 3, 5, 0) == 0,
+               "zero block cap disables reuse");
+    }
+
+    {
+        KvPoolConfig cfg = small_config(3);
+        cfg.sink_tokens = 8; // protect all active blocks from stage-3 reclamation
+        Int8KvPool pool(cfg);
+        SlotScheduler sched(2, 4, &pool);
+
+        AdmissionRequest r1;
+        r1.req_id = 1;
+        r1.prompt_tokens = 8; // 2 blocks
+        r1.max_new_tokens = 2;
+        r1.prefix_hash = 0x1111ULL;
+        expect(sched.submit(r1), "submit holder request");
+        RunningSlot out;
+        expect(sched.admit_next(10, &out), "admit holder request");
+        KvPoolStats st = pool.stats();
+        expect(st.active_blocks == 2 && st.free_blocks == 1, "holder occupies 2 blocks");
+
+        AdmissionRequest r2;
+        r2.req_id = 2;
+        r2.prompt_tokens = 8; // needs 2 blocks; only 1 free and none reclaimable
+        r2.max_new_tokens = 2;
+        r2.prefix_hash = 0x2222ULL;
+        expect(sched.submit(r2), "submit allocation-failure request");
+        expect(!sched.admit_next(11, &out), "admit fails on partial block shortfall");
+        st = pool.stats();
+        expect(st.active_blocks == 2 && st.free_blocks == 1,
+               "partial allocation released on admission failure");
+        SchedulerStats ss = sched.stats();
+        expect(ss.active_slots == 1 && ss.queued_requests == 1 && ss.total_admitted == 1,
+               "failed admission does not mark slot busy or pop queue");
+        expect(sched.complete_slot(0, 12, false), "complete holder request");
+        expect(sched.admit_next(13, &out), "request admits after capacity returns");
+        expect(out.req_id == 2 && out.slot_id == 0, "retry admits queued request into free slot");
+        st = pool.stats();
+        expect(st.active_blocks == 2 && st.cached_prefix_blocks == 0,
+               "retry allocates full two blocks without leak");
+        expect(sched.complete_slot(0, 14, false), "complete retried request");
+
+        AdmissionRequest too_big;
+        too_big.req_id = 3;
+        too_big.prompt_tokens = 13; // needs 4 blocks > 3 total
+        expect(!sched.submit(too_big), "impossible KV request rejected at submit");
+    }
+
+    {
+        SlotScheduler sched(2, 4, nullptr);
+        AdmissionRequest r1;
+        r1.req_id = 10;
+        r1.max_new_tokens = 2;
+        AdmissionRequest r2 = r1;
+        r2.req_id = 11;
+        AdmissionRequest r3 = r1;
+        r3.req_id = 12;
+        RunningSlot out;
+        expect(sched.submit(r1) && sched.submit(r2) && sched.submit(r3),
+               "submit three queued requests");
+        expect(sched.admit_request(11, 1, &out) == AdmitStatus::NotFront,
+               "non-front admit_request waits");
+        expect(sched.admit_request(10, 2, &out) == AdmitStatus::Admitted,
+               "front admit_request admitted slot 0");
+        expect(sched.admit_request(11, 3, &out) == AdmitStatus::Admitted,
+               "second request admitted concurrently into slot 1");
+        expect(sched.admit_request(12, 4, &out) == AdmitStatus::NoFreeSlot,
+               "queued request waits while all slots busy");
+        expect(sched.admit_request(999, 5, &out) == AdmitStatus::NotFound,
+               "unknown admit_request returns NotFound");
+        expect(sched.complete_slot(0, 6, false), "free slot 0 for queued request");
+        expect(sched.admit_request(12, 7, &out) == AdmitStatus::Admitted,
+               "queued request admitted after slot frees");
+        expect(out.slot_id == 0 && out.req_id == 12, "queued request used freed slot 0");
+        expect(sched.complete_slot(1, 8, false) && sched.complete_slot(0, 9, false),
+               "complete admission test slots");
+    }
+
+    std::printf("PASS: prefix reuse cap, partial allocation release/requeue, concurrent admit_request\n");
+    return true;
+}
+
 bool test_scheduler_fifo_and_cancel() {
     SlotScheduler sched(2, 3, nullptr);
 
@@ -492,6 +592,7 @@ int main() {
     if (!test_quant_round_trip()) return 1;
     if (!test_three_stage_eviction()) return 1;
     if (!test_prefix_cache_reuse()) return 1;
+    if (!test_prefix_reuse_cap_and_allocation_failure()) return 1;
     if (!test_scheduler_fifo_and_cancel()) return 1;
     if (!test_scheduler_stress()) return 1;
 

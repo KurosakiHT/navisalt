@@ -7,15 +7,157 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
 
 using navisalt::qwen4::LayerWeightManifest;
+using navisalt::qwen4::PleConfig;
 using navisalt::qwen4::Qwen4WeightManifest;
 using navisalt::qwen4::SmoothScalesOut;
 using navisalt::qwen4::TensorRef;
+
+template <typename T>
+void put_pod(std::vector<uint8_t>& buf, T val) {
+    const size_t off = buf.size();
+    buf.resize(off + sizeof(T));
+    std::memcpy(buf.data() + off, &val, sizeof(T));
+}
+
+void put_str(std::vector<uint8_t>& buf, const std::string& s) {
+    put_pod<uint64_t>(buf, static_cast<uint64_t>(s.size()));
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+
+void put_kv_u32(std::vector<uint8_t>& body, const std::string& key, uint32_t value) {
+    put_str(body, key);
+    put_pod<uint32_t>(body, 4u); // UINT32
+    put_pod<uint32_t>(body, value);
+}
+
+void put_kv_u32_array(std::vector<uint8_t>& body, const std::string& key,
+                      const std::vector<uint32_t>& values) {
+    put_str(body, key);
+    put_pod<uint32_t>(body, 9u); // ARRAY
+    put_pod<uint32_t>(body, 4u); // UINT32 element
+    put_pod<uint64_t>(body, static_cast<uint64_t>(values.size()));
+    for (const uint32_t v : values) put_pod<uint32_t>(body, v);
+}
+
+void put_kv_u64_array(std::vector<uint8_t>& body, const std::string& key,
+                      const std::vector<uint64_t>& values) {
+    put_str(body, key);
+    put_pod<uint32_t>(body, 9u); // ARRAY
+    put_pod<uint32_t>(body, 10u); // UINT64 element
+    put_pod<uint64_t>(body, static_cast<uint64_t>(values.size()));
+    for (const uint64_t v : values) put_pod<uint64_t>(body, v);
+}
+
+std::vector<uint8_t> make_ple_metadata_gguf(uint32_t ngram_size, size_t mult_len,
+                                            size_t off_len, size_t vocab_len,
+                                            bool zero_vocab, bool include_offsets) {
+    std::vector<uint8_t> body;
+    uint64_t kv_count = 0;
+    auto add_str = [&](const std::string& key, const std::string& value) {
+        put_str(body, key);
+        put_pod<uint32_t>(body, 8u); // STRING
+        put_str(body, value);
+        ++kv_count;
+    };
+    auto add_u32 = [&](const std::string& key, uint32_t value) {
+        put_kv_u32(body, key, value);
+        ++kv_count;
+    };
+    add_str("general.architecture", "qwen4exp");
+    add_u32("qwen4exp.ple.ngram_size", ngram_size);
+    add_u32("qwen4exp.ple.heads_per_ngram", 8);
+    add_u32("qwen4exp.ple.conv_kernel", 4);
+    add_u32("qwen4exp.ple.eos_token_id", 99);
+    put_kv_u32_array(body, "qwen4exp.ple.layers", {1});
+    ++kv_count;
+    std::vector<uint64_t> mult;
+    for (size_t i = 0; i < mult_len; ++i) mult.push_back(i + 1);
+    put_kv_u64_array(body, "qwen4exp.ple.layer_multipliers", mult);
+    ++kv_count;
+    if (include_offsets) {
+        std::vector<uint64_t> offsets(off_len);
+        for (size_t i = 0; i < off_len; ++i) offsets[i] = i * 10000ULL;
+        put_kv_u64_array(body, "qwen4exp.ple.head_offsets", offsets);
+        ++kv_count;
+        std::vector<uint64_t> vocab(vocab_len, 1000ULL);
+        if (zero_vocab && !vocab.empty()) vocab[vocab.size() / 2] = 0;
+        put_kv_u64_array(body, "qwen4exp.ple.head_vocab_sizes", vocab);
+        ++kv_count;
+    }
+    std::vector<uint8_t> out;
+    put_pod<uint32_t>(out, 0x46554747u);
+    put_pod<uint32_t>(out, 3u);
+    put_pod<uint64_t>(out, 0u); // no tensors
+    put_pod<uint64_t>(out, kv_count);
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+bool check_ple_metadata_case(const char* label, const std::vector<uint8_t>& bytes,
+                             bool expect_ok) {
+    const std::string path =
+        "/tmp/navisalt_ple_test_" + std::to_string(getpid()) + "_" + label + ".gguf";
+    {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+    }
+    navisalt::GgufReader gguf;
+    std::string err;
+    if (!gguf.open(path, &err)) {
+        std::fprintf(stderr, "FAIL: synthetic PLE GGUF open (%s): %s\n", label, err.c_str());
+        std::remove(path.c_str());
+        return false;
+    }
+    PleConfig cfg;
+    const bool ok = navisalt::qwen4::read_ple_config(gguf, &cfg);
+    gguf.close();
+    std::remove(path.c_str());
+    if (ok != expect_ok) {
+        std::fprintf(stderr, "FAIL: PLE metadata case %s got=%d expected=%d\n", label,
+                     ok ? 1 : 0, expect_ok ? 1 : 0);
+        return false;
+    }
+    if (ok &&
+        (cfg.ngram_size != 3 || cfg.heads_per_ngram != 8 || cfg.n_heads != 16 ||
+         cfg.head_offsets.size() != 16 || cfg.head_vocab_sizes.size() != 16 ||
+         cfg.multipliers.size() < 3)) {
+        std::fprintf(stderr, "FAIL: valid PLE metadata fields mismatch\n");
+        return false;
+    }
+    return true;
+}
+
+bool test_ple_metadata_validation() {
+    bool ok = true;
+    if (!check_ple_metadata_case("valid", make_ple_metadata_gguf(3, 3, 16, 16, false, true),
+                                 true)) ok = false;
+    if (!check_ple_metadata_case("ngram17", make_ple_metadata_gguf(17, 3, 16, 16, false, true),
+                                 false)) ok = false;
+    if (!check_ple_metadata_case("ngram0", make_ple_metadata_gguf(0, 3, 16, 16, false, true),
+                                 false)) ok = false;
+    if (!check_ple_metadata_case("short_mult", make_ple_metadata_gguf(3, 2, 16, 16, false, true),
+                                 false)) ok = false;
+    if (!check_ple_metadata_case("short_off", make_ple_metadata_gguf(3, 3, 15, 16, false, true),
+                                 false)) ok = false;
+    if (!check_ple_metadata_case("short_vocab", make_ple_metadata_gguf(3, 3, 16, 15, false, true),
+                                 false)) ok = false;
+    if (!check_ple_metadata_case("zero_vocab", make_ple_metadata_gguf(3, 3, 16, 16, true, true),
+                                 false)) ok = false;
+    if (!check_ple_metadata_case("missing_arrays", make_ple_metadata_gguf(3, 3, 16, 16, false, false),
+                                 false)) ok = false;
+    if (!ok) return false;
+    std::printf("PASS: PLE metadata validation rejects bad ngram/arrays/vocab and accepts valid config\n");
+    return true;
+}
 
 std::string dims_str(const std::vector<uint64_t>& dims) {
     std::string s = "[";
@@ -220,6 +362,7 @@ bool check_smooth_scales(const Qwen4WeightManifest& manifest, int layer) {
 } // namespace
 
 int main() {
+    if (!test_ple_metadata_validation()) return 1;
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path root("/home/kurosaki/models/Qwen4-35B-A3B/");

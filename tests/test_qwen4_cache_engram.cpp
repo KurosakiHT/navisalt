@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -91,6 +93,218 @@ bool test_ple_hash_rows_synthetic() {
     }
 
     std::printf("PASS: synthetic ple_hash_rows (n=2, n=3, EOS reset, sequence-start reset)\n");
+    return true;
+}
+
+bool test_ple_malformed_boundary() {
+    navisalt::qwen4::PleConfig cfg;
+    cfg.ngram_size = 3;
+    cfg.heads_per_ngram = 8;
+    cfg.n_heads = 16;
+    cfg.head_dim = 128;
+    cfg.eos_token_id = 99;
+    cfg.multipliers = {1, 2, 3};
+    cfg.head_offsets.assign(cfg.n_heads, 0);
+    cfg.head_vocab_sizes.assign(cfg.n_heads, 1000);
+    const int32_t history[3] = {1, 2, 3};
+    int32_t rows[16]{};
+    if (!navisalt::qwen4::ple_hash_rows(cfg, history, 2, rows)) {
+        std::fprintf(stderr, "FAIL: valid PLE config rejected by helper\n");
+        return false;
+    }
+
+    navisalt::qwen4::PleConfig bad = cfg;
+    bad.ngram_size = 17;
+    if (navisalt::qwen4::ple_hash_rows(bad, history, 2, rows)) {
+        std::fprintf(stderr, "FAIL: ngram_size=17 accepted by helper\n");
+        return false;
+    }
+    bad = cfg;
+    bad.multipliers.resize(2);
+    if (navisalt::qwen4::ple_hash_rows(bad, history, 2, rows)) {
+        std::fprintf(stderr, "FAIL: short multipliers accepted by helper\n");
+        return false;
+    }
+    bad = cfg;
+    bad.head_offsets.resize(15);
+    if (navisalt::qwen4::ple_hash_rows(bad, history, 2, rows)) {
+        std::fprintf(stderr, "FAIL: short head_offsets accepted by helper\n");
+        return false;
+    }
+    bad = cfg;
+    bad.head_vocab_sizes[7] = 0;
+    if (navisalt::qwen4::ple_hash_rows(bad, history, 2, rows)) {
+        std::fprintf(stderr, "FAIL: zero head vocab size accepted by helper\n");
+        return false;
+    }
+    if (navisalt::qwen4::ple_hash_rows(cfg, nullptr, 2, rows) ||
+        navisalt::qwen4::ple_hash_rows(cfg, history, -1, rows)) {
+        std::fprintf(stderr, "FAIL: null/negative helper input accepted\n");
+        return false;
+    }
+    std::printf("PASS: ple_hash_rows rejects malformed ngram/multiplier/offset/vocab inputs\n");
+    return true;
+}
+
+void write_synthetic_cache(const std::string& path,
+                           const navisalt::qwen4::TieredV2CacheHeader& hdr,
+                           uint64_t file_size) {
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(reinterpret_cast<const char*>(&hdr),
+              static_cast<std::streamsize>(sizeof(hdr)));
+    ofs.seekp(static_cast<std::streamoff>(file_size - 1));
+    const char zero = 0;
+    ofs.write(&zero, 1);
+}
+
+navisalt::qwen4::TieredV2CacheHeader make_cache_header(uint32_t version,
+                                                       uint64_t expert_bytes,
+                                                       uint64_t* file_size) {
+    navisalt::qwen4::TieredV2CacheHeader hdr{};
+    std::memcpy(hdr.magic, "N100Q4EC", 8);
+    hdr.version = version;
+    hdr.cold_fmt = 0;
+    hdr.n_layers = navisalt::qwen4::TieredV2Cache::kExpectedLayers;
+    hdr.n_experts = navisalt::qwen4::TieredV2Cache::kExpectedExperts;
+    hdr.hc_mult = 4;
+    hdr.hc_low_rank = 256;
+    hdr.hot_expert_bytes = expert_bytes;
+    hdr.cold_expert_bytes = expert_bytes;
+    hdr.smooth_table_off = 4096;
+    hdr.hot_order_off =
+        hdr.smooth_table_off + navisalt::qwen4::TieredV2Cache::kSmoothTableBytes;
+    hdr.dense_off =
+        hdr.hot_order_off + navisalt::qwen4::TieredV2Cache::kHotOrderBytes;
+    for (uint32_t l = 0; l < 40; ++l) {
+        hdr.dense_layer_off[l] = static_cast<uint64_t>(l) * 4096ULL;
+        hdr.layer_exp_fmt[l] = (l % 4 == 3) ? navisalt::qwen4::TieredV2Cache::kHybrid25B
+                                            : navisalt::qwen4::TieredV2Cache::kA2_8L;
+        hdr.layer_exp_bytes[l] =
+            (version == 1) ? expert_bytes : hdr.hot_expert_bytes;
+    }
+    hdr.experts_off = hdr.dense_off + 40ULL * 4096ULL;
+    if (version == 1) {
+        hdr.layer_expert_stride = 256ULL * expert_bytes;
+    } else {
+        hdr.layer_expert_stride = 0;
+        const uint64_t span = 256ULL * expert_bytes;
+        for (uint32_t l = 0; l < 40; ++l) {
+            hdr.layer_exp_off[l] = hdr.experts_off + static_cast<uint64_t>(l) * span;
+        }
+    }
+    *file_size = hdr.experts_off + 40ULL * 256ULL * expert_bytes;
+    hdr.total_file_bytes = *file_size;
+    return hdr;
+}
+
+bool expect_cache_open_fails(const std::string& base_path,
+                             const navisalt::qwen4::TieredV2CacheHeader& hdr,
+                             uint64_t file_size, const char* label) {
+    const std::string path = base_path + "_" + label + ".cache";
+    write_synthetic_cache(path, hdr, file_size);
+    navisalt::qwen4::TieredV2Cache cache;
+    std::string err;
+    const bool opened = cache.open(path, &err);
+    cache.close();
+    std::remove(path.c_str());
+    if (opened) {
+        std::fprintf(stderr, "FAIL: corrupt cache accepted: %s\n", label);
+        return false;
+    }
+    return true;
+}
+
+bool test_tiered_cache_validation() {
+    const std::string base = "/tmp/navisalt_cache_test_" + std::to_string(getpid());
+    uint64_t file_size = 0;
+    auto hdr = make_cache_header(2, 8, &file_size);
+    const std::string valid_path = base + "_valid.cache";
+    write_synthetic_cache(valid_path, hdr, file_size);
+    {
+        navisalt::qwen4::TieredV2Cache cache;
+        std::string err;
+        if (!cache.open(valid_path, &err)) {
+            std::fprintf(stderr, "FAIL: valid synthetic cache rejected: %s\n", err.c_str());
+            std::remove(valid_path.c_str());
+            return false;
+        }
+        uint64_t extent = 0;
+        const uint8_t* ptr = cache.dense_layer_ptr(0, &extent);
+        if (ptr == nullptr || extent != 4096) {
+            std::fprintf(stderr, "FAIL: valid dense extent ptr=%p extent=%llu\n",
+                         static_cast<const void*>(ptr),
+                         static_cast<unsigned long long>(extent));
+            cache.close();
+            std::remove(valid_path.c_str());
+            return false;
+        }
+        if (cache.dense_layer_ptr(40) != nullptr ||
+            cache.exp_off(0, 0) != hdr.layer_exp_off[0]) {
+            std::fprintf(stderr, "FAIL: dense/exp accessor bounds mismatch\n");
+            cache.close();
+            std::remove(valid_path.c_str());
+            return false;
+        }
+        cache.close();
+    }
+    std::remove(valid_path.c_str());
+
+    bool ok = true;
+    {
+        auto bad = hdr;
+        bad.smooth_table_off = file_size;
+        if (!expect_cache_open_fails(base, bad, file_size, "smooth_off")) ok = false;
+    }
+    {
+        auto bad = hdr;
+        bad.hot_order_off = file_size - 1;
+        if (!expect_cache_open_fails(base, bad, file_size, "hot_order")) ok = false;
+    }
+    {
+        auto bad = hdr;
+        bad.dense_off = bad.experts_off + 1;
+        if (!expect_cache_open_fails(base, bad, file_size, "dense_range")) ok = false;
+    }
+    {
+        auto bad = hdr;
+        bad.dense_layer_off[39] = bad.experts_off - bad.dense_off;
+        if (!expect_cache_open_fails(base, bad, file_size, "dense_extent")) ok = false;
+    }
+    {
+        auto bad = hdr;
+        bad.layer_exp_bytes[7] = UINT64_MAX;
+        if (!expect_cache_open_fails(base, bad, file_size, "expert_bytes_overflow")) ok = false;
+    }
+    {
+        auto bad = hdr;
+        bad.layer_exp_off[39] = file_size;
+        if (!expect_cache_open_fails(base, bad, file_size, "expert_offset")) ok = false;
+    }
+    {
+        auto bad = hdr;
+        bad.layer_expert_stride = UINT64_MAX;
+        if (!expect_cache_open_fails(base, bad, file_size, "expert_stride_v2")) ok = false;
+    }
+    {
+        uint64_t v1_size = 0;
+        auto v1 = make_cache_header(1, 8, &v1_size);
+        const std::string v1_path = base + "_v1.cache";
+        write_synthetic_cache(v1_path, v1, v1_size);
+        navisalt::qwen4::TieredV2Cache cache;
+        std::string err;
+        if (!cache.open(v1_path, &err)) {
+            std::fprintf(stderr, "FAIL: valid v1 cache rejected: %s\n", err.c_str());
+            ok = false;
+        }
+        cache.close();
+        std::remove(v1_path.c_str());
+        v1.layer_expert_stride = 0;
+        if (!expect_cache_open_fails(base, v1, v1_size, "v1_stride_small")) ok = false;
+        v1.layer_expert_stride = UINT64_MAX;
+        if (!expect_cache_open_fails(base, v1, v1_size, "v1_stride_overflow")) ok = false;
+    }
+    if (!ok) return false;
+    std::printf("PASS: tiered cache validates fixed/per-layer offsets/extents and accessor bounds\n");
     return true;
 }
 
@@ -287,6 +501,8 @@ bool test_real_tokenizer(const std::string& path) {
 int main() {
     bool ok = true;
     if (!test_ple_hash_rows_synthetic()) ok = false;
+    if (!test_ple_malformed_boundary()) ok = false;
+    if (!test_tiered_cache_validation()) ok = false;
 
     namespace fs = std::filesystem;
     std::error_code ec;

@@ -131,8 +131,10 @@ public:
     }
 
     // Re-attaches cached blocks matching prefix_hash to new_slot_id. Returns blocks reused.
-    int try_reuse_prefix(uint64_t prefix_hash, int new_slot_id, uint64_t tick) {
-        if (new_slot_id < 0) return 0;
+    // When max_blocks >= 0, reuse is capped so extra cached blocks stay in the cache.
+    int try_reuse_prefix(uint64_t prefix_hash, int new_slot_id, uint64_t tick,
+                         int max_blocks = -1) {
+        if (new_slot_id < 0 || max_blocks == 0) return 0;
         std::lock_guard<std::mutex> lock(mu_);
         std::vector<int> matches;
         for (size_t b = 0; b < total_blocks_; ++b) {
@@ -147,6 +149,9 @@ public:
             if (ma.order != mb.order) return ma.order < mb.order;
             return a < b;
         });
+        if (max_blocks > 0 && matches.size() > static_cast<size_t>(max_blocks)) {
+            matches.resize(static_cast<size_t>(max_blocks));
+        }
         std::vector<int>& dst = slot_blocks_[new_slot_id];
         for (int block_id : matches) {
             BlockMeta& meta = blocks_[static_cast<size_t>(block_id)];

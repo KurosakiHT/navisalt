@@ -3,7 +3,9 @@
 #include "navisalt/hardware_probe.hpp"
 
 #include <arpa/inet.h>
+#include <cfloat>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +50,9 @@ public:
     }
 
 private:
+    static constexpr size_t kMaxNodes = 32768;
+    static constexpr int kMaxDepth = 64;
+
     void skip_ws() {
         while (pos_ < text_.size()) {
             const char c = text_[pos_];
@@ -163,7 +168,7 @@ private:
         const std::string token = text_.substr(start, pos_ - start);
         out.type = JsonValue::NUMBER;
         out.number = std::strtod(token.c_str(), nullptr);
-        return true;
+        return std::isfinite(out.number);
     }
 
     bool match_literal(const char* lit) {
@@ -174,7 +179,9 @@ private:
     }
 
     bool parse_value(JsonValue& out, int depth) {
-        if (depth > 64) return false;
+        if (depth > kMaxDepth) return false;
+        if (nodes_ >= kMaxNodes) return false;
+        ++nodes_;
         skip_ws();
         if (pos_ >= text_.size()) return false;
         const char c = text_[pos_];
@@ -260,6 +267,7 @@ private:
 
     const std::string& text_;
     size_t pos_ = 0;
+    size_t nodes_ = 0;
 };
 
 std::string json_escape(const std::string& s) {
@@ -295,16 +303,41 @@ std::string string_field(const JsonValue& obj, const char* key, const std::strin
     return v->str;
 }
 
-int int_field(const JsonValue& obj, const char* key, int def) {
+bool int_field_in_range(const JsonValue& obj, const char* key, int min_value, int max_value,
+                        int def, int* out) {
+    if (out == nullptr) return false;
     const JsonValue* v = obj.find(key);
-    if (!v || v->type != JsonValue::NUMBER) return def;
-    return static_cast<int>(v->number);
+    if (!v) {
+        if (def < min_value || def > max_value) return false;
+        *out = def;
+        return true;
+    }
+    if (v->type != JsonValue::NUMBER || !std::isfinite(v->number) ||
+        std::floor(v->number) != v->number) {
+        return false;
+    }
+    if (v->number < static_cast<double>(min_value) ||
+        v->number > static_cast<double>(max_value)) {
+        return false;
+    }
+    *out = static_cast<int>(v->number);
+    return true;
 }
 
-float float_field(const JsonValue& obj, const char* key, float def) {
+bool float_field_in_range(const JsonValue& obj, const char* key, float def, float* out) {
+    if (out == nullptr) return false;
     const JsonValue* v = obj.find(key);
-    if (!v || v->type != JsonValue::NUMBER) return def;
-    return static_cast<float>(v->number);
+    if (!v) {
+        *out = def;
+        return true;
+    }
+    if (v->type != JsonValue::NUMBER || !std::isfinite(v->number) ||
+        v->number < -static_cast<double>(FLT_MAX) ||
+        v->number > static_cast<double>(FLT_MAX)) {
+        return false;
+    }
+    *out = static_cast<float>(v->number);
+    return true;
 }
 
 bool bool_field(const JsonValue& obj, const char* key, bool def) {
@@ -367,7 +400,9 @@ std::string flatten_prompt(const JsonValue& root, const std::vector<std::pair<st
     return prompt;
 }
 
-bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style, ChatRequest& req) {
+bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style,
+                        int max_tokens_limit, ChatRequest& req) {
+    if (max_tokens_limit <= 0) return false;
     JsonValue root;
     JsonParser parser(body);
     if (!parser.parse(root) || root.type != JsonValue::OBJECT) return false;
@@ -377,8 +412,12 @@ bool parse_chat_request(const std::string& body, ChatRequest::ApiStyle style, Ch
     req = ChatRequest{};
     req.api_style = style;
     req.model = string_field(root, "model");
-    req.max_tokens = int_field(root, "max_tokens", 256);
-    req.temperature = float_field(root, "temperature", 0.0f);
+    const int default_max_tokens = max_tokens_limit < 256 ? max_tokens_limit : 256;
+    if (!int_field_in_range(root, "max_tokens", 1, max_tokens_limit, default_max_tokens,
+                            &req.max_tokens)) {
+        return false;
+    }
+    if (!float_field_in_range(root, "temperature", 0.0f, &req.temperature)) return false;
     req.stream = bool_field(root, "stream", false);
     req.prompt = flatten_prompt(root, {});
     return true;
@@ -418,10 +457,29 @@ std::string anthropic_stop_reason(const std::string& stop) {
     return stop;
 }
 
+bool constant_time_equal(const std::string& a, const std::string& b) {
+    unsigned char diff = a.size() == b.size() ? 0 : 1;
+    const size_t n = a.size() > b.size() ? a.size() : b.size();
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char ca =
+            i < a.size() ? static_cast<unsigned char>(a[i]) : static_cast<unsigned char>(0);
+        const unsigned char cb =
+            i < b.size() ? static_cast<unsigned char>(b[i]) : static_cast<unsigned char>(0);
+        diff = static_cast<unsigned char>(diff | static_cast<unsigned char>(ca ^ cb));
+    }
+    return diff == 0;
+}
+
 } // namespace
 
-HttpServer::HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn)
-    : host_(std::move(host)), port_(port), model_id_(std::move(model_id)), gen_fn_(std::move(gen_fn)) {}
+HttpServer::HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
+                       std::string api_key, int max_tokens_limit)
+    : host_(std::move(host)),
+      port_(port),
+      model_id_(std::move(model_id)),
+      gen_fn_(std::move(gen_fn)),
+      api_key_(std::move(api_key)),
+      max_tokens_limit_(max_tokens_limit > 0 ? max_tokens_limit : 2048) {}
 
 HttpServer::~HttpServer() {
     stop();
@@ -451,39 +509,50 @@ bool HttpServer::start() {
     ::freeaddrinfo(res);
     if (fd < 0) return false;
 
+    struct sockaddr_in addr {};
+    socklen_t addr_len = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) != 0) {
+        ::close(fd);
+        return false;
+    }
+    const bool loopback_bind = ((ntohl(addr.sin_addr.s_addr) >> 24) == 127);
+    if (api_key_.empty() && !loopback_bind) {
+        ::close(fd);
+        return false;
+    }
+    bound_port_ = static_cast<int>(ntohs(addr.sin_port));
+
     if (::listen(fd, 128) != 0) {
         ::close(fd);
         return false;
     }
 
-    struct sockaddr_in addr {};
-    socklen_t addr_len = sizeof(addr);
-    if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &addr_len) == 0) {
-        bound_port_ = static_cast<int>(ntohs(addr.sin_port));
-    } else {
-        bound_port_ = port_;
-    }
-
     listen_fd_ = fd;
     running_.store(true);
-    accept_thread_ = std::thread([this] { accept_loop(); });
-    return true;
-}
-
-void HttpServer::stop() {
-    if (!running_.exchange(false)) {
-        if (accept_thread_.joinable()) accept_thread_.join();
-        if (listen_fd_ >= 0) {
-            ::close(listen_fd_);
-            listen_fd_ = -1;
+    try {
+        workers_.reserve(kWorkerThreads);
+        for (size_t i = 0; i < kWorkerThreads; ++i) {
+            workers_.emplace_back([this] { worker_loop(); });
         }
+        accept_thread_ = std::thread([this] { accept_loop(); });
+    } catch (const std::exception&) {
+        running_.store(false);
+        queue_cv_.notify_all();
         for (auto& worker : workers_) {
             if (worker.joinable()) worker.join();
         }
         workers_.clear();
-        return;
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+        }
+        return false;
     }
+    return true;
+}
 
+void HttpServer::stop() {
+    running_.store(false);
     if (accept_thread_.joinable()) accept_thread_.join();
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
@@ -493,10 +562,25 @@ void HttpServer::stop() {
         std::lock_guard<std::mutex> lock(clients_mutex_);
         for (const int client : client_fds_) ::shutdown(client, SHUT_RDWR);
     }
+    queue_cv_.notify_all();
     for (auto& worker : workers_) {
         if (worker.joinable()) worker.join();
     }
     workers_.clear();
+    std::deque<int> leftover;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        leftover.swap(pending_fds_);
+    }
+    for (const int fd : leftover) {
+        {
+            std::lock_guard<std::mutex> lock(clients_mutex_);
+            if (client_fds_.erase(fd) > 0) {
+                metrics_.active_connections.fetch_sub(1);
+            }
+        }
+        ::close(fd);
+    }
 }
 
 void HttpServer::accept_loop() {
@@ -521,13 +605,68 @@ void HttpServer::accept_loop() {
         tv.tv_usec = 0;
         ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        bool queued = false;
         {
-            std::lock_guard<std::mutex> lock(clients_mutex_);
-            client_fds_.insert(client);
+            std::lock_guard<std::mutex> queue_lock(queue_mutex_);
+            if (pending_fds_.size() < kMaxPendingConnections) {
+                {
+                    std::lock_guard<std::mutex> lock(clients_mutex_);
+                    client_fds_.insert(client);
+                }
+                metrics_.active_connections.fetch_add(1);
+                pending_fds_.push_back(client);
+                queue_cv_.notify_one();
+                queued = true;
+            }
         }
-        metrics_.active_connections.fetch_add(1);
-        workers_.emplace_back([this, client] { handle_client(client); });
+        if (!queued) {
+            send_error(client, 503, "Service Unavailable", "connection queue full");
+            ::close(client);
+        }
     }
+}
+
+void HttpServer::worker_loop() {
+    for (;;) {
+        int fd = -1;
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            queue_cv_.wait(lock, [this] {
+                return !pending_fds_.empty() || !running_.load();
+            });
+            if (pending_fds_.empty()) {
+                if (!running_.load()) return;
+                continue;
+            }
+            fd = pending_fds_.front();
+            pending_fds_.pop_front();
+        }
+        handle_client(fd);
+    }
+}
+
+bool HttpServer::authorized(const std::map<std::string, std::string>& headers) const {
+    if (api_key_.empty()) return true;
+    const auto auth_it = headers.find("authorization");
+    if (auth_it != headers.end()) {
+        const std::string& value = auth_it->second;
+        if (value.size() > 7 && value[6] == ' ') {
+            static constexpr char kBearer[] = "bearer";
+            bool bearer = true;
+            for (size_t i = 0; i < 6; ++i) {
+                char c = value[i];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                if (c != kBearer[i]) {
+                    bearer = false;
+                    break;
+                }
+            }
+            if (bearer && constant_time_equal(value.substr(7), api_key_)) return true;
+        }
+    }
+    const auto key_it = headers.find("x-api-key");
+    if (key_it != headers.end() && constant_time_equal(key_it->second, api_key_)) return true;
+    return false;
 }
 
 void HttpServer::handle_client(int fd) {
@@ -615,6 +754,14 @@ void HttpServer::handle_client(int fd) {
         size_t vend = value.size();
         while (vend > vstart && (value[vend - 1] == ' ' || value[vend - 1] == '\t')) --vend;
         header_map[key] = value.substr(vstart, vend - vstart);
+    }
+
+    // /health stays unauthenticated for liveness probes; every other endpoint
+    // requires the configured API key.
+    if (!api_key_.empty() && target != "/health" && !authorized(header_map)) {
+        send_error(fd, 401, "Unauthorized", "invalid or missing API key");
+        cleanup();
+        return;
     }
 
     size_t content_length = 0;
@@ -821,7 +968,7 @@ void HttpServer::handle_models(int fd) {
 
 void HttpServer::handle_chat_completions(int fd, const std::string& body) {
     ChatRequest req;
-    if (!parse_chat_request(body, ChatRequest::OPENAI, req)) {
+    if (!parse_chat_request(body, ChatRequest::OPENAI, max_tokens_limit_, req)) {
         send_error(fd, 400, "Bad Request", "invalid JSON chat completion request");
         return;
     }
@@ -855,6 +1002,12 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
         const bool ok = generate(req, on_chunk, out_text, prompt_tokens, completion_tokens, stop_reason);
         metrics_.prompt_tokens_total.fetch_add(static_cast<uint64_t>(prompt_tokens));
         metrics_.completion_tokens_total.fetch_add(static_cast<uint64_t>(completion_tokens));
+        if (!ok) {
+            send_all(fd, "data: {\"error\":{\"message\":\"generation failed\","
+                         "\"type\":\"server_error\"}}\n\n");
+            finish_status(500);
+            return;
+        }
         const std::string final_event =
             "data: {\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
             std::to_string(created) + ",\"model\":\"" + json_escape(model) +
@@ -862,7 +1015,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
             json_escape(stop_reason) + "\"}]}\n\n";
         send_all(fd, final_event);
         send_all(fd, "data: [DONE]\n\n");
-        finish_status(ok ? 200 : 500);
+        finish_status(200);
         return;
     }
 
@@ -891,7 +1044,7 @@ void HttpServer::handle_chat_completions(int fd, const std::string& body) {
 
 void HttpServer::handle_messages(int fd, const std::string& body) {
     ChatRequest req;
-    if (!parse_chat_request(body, ChatRequest::ANTHROPIC, req)) {
+    if (!parse_chat_request(body, ChatRequest::ANTHROPIC, max_tokens_limit_, req)) {
         send_error(fd, 400, "Bad Request", "invalid JSON messages request");
         return;
     }
@@ -934,6 +1087,13 @@ void HttpServer::handle_messages(int fd, const std::string& body) {
         const bool ok = generate(req, on_chunk, out_text, prompt_tokens, completion_tokens, stop_reason);
         metrics_.prompt_tokens_total.fetch_add(static_cast<uint64_t>(prompt_tokens));
         metrics_.completion_tokens_total.fetch_add(static_cast<uint64_t>(completion_tokens));
+        if (!ok) {
+            send_all(fd,
+                     "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\","
+                     "\"message\":\"generation failed\"}}\n\n");
+            finish_status(500);
+            return;
+        }
         send_all(fd,
                  "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n");
         const std::string delta_event =
@@ -943,7 +1103,7 @@ void HttpServer::handle_messages(int fd, const std::string& body) {
             std::to_string(completion_tokens) + "}}\n\n";
         send_all(fd, delta_event);
         send_all(fd, "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
-        finish_status(ok ? 200 : 500);
+        finish_status(200);
         return;
     }
 

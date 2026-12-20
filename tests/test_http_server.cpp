@@ -3,15 +3,20 @@
 #include "navisalt/hardware_probe.hpp"
 
 #include <arpa/inet.h>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -89,6 +94,30 @@ std::string get_request(const std::string& path) {
 std::string post_request(const std::string& path, const std::string& body) {
     return "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
            "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+}
+
+std::string get_with_header(const std::string& path, const std::string& name,
+                            const std::string& value) {
+    return "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n" + name + ": " + value +
+           "\r\nConnection: close\r\n\r\n";
+}
+
+std::string post_with_header(const std::string& path, const std::string& body,
+                             const std::string& name, const std::string& value) {
+    return "POST " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n" +
+           name + ": " + value + "\r\nContent-Length: " + std::to_string(body.size()) +
+           "\r\nConnection: close\r\n\r\n" + body;
+}
+
+int count_threads() {
+    DIR* dir = ::opendir("/proc/self/task");
+    if (dir == nullptr) return -1;
+    int count = 0;
+    while (struct dirent* ent = ::readdir(dir)) {
+        if (ent->d_name[0] != '.') ++count;
+    }
+    ::closedir(dir);
+    return count;
 }
 
 bool metric_equals(const std::string& body, const std::string& name, const std::string& value) {
@@ -255,6 +284,252 @@ int main() {
         if (!metric_equals(body2, "navisalt_requests_error_total", "1"))
             return fail("metrics error after 404 mismatch");
         std::printf("PASS: GET /metrics after 404 requests=8 ok=7 err=1\n");
+    }
+
+    // 7. Bounded worker pool: repeated completed requests do not grow threads.
+    {
+        const int threads_before = count_threads();
+        if (threads_before <= 0) return fail("could not count threads before requests");
+        for (int i = 0; i < 64; ++i) {
+            if (!raw_request(port, get_request("/health"), resp))
+                return fail("health request failed during thread-pool check");
+            if (status_of(resp) != 200) return fail("health status during thread-pool check");
+        }
+        const int threads_after = count_threads();
+        if (threads_after != threads_before || threads_after > threads_before + 1) {
+            return fail("completed requests grew worker threads unbounded");
+        }
+        std::printf("PASS: bounded HTTP worker pool stable threads=%d after 64 requests\n",
+                    threads_after);
+    }
+
+    // 8. Large/deep JSON is rejected by parser budgets without unbounded allocation.
+    {
+        std::string huge = "{\"messages\":[{\"role\":\"user\",\"content\":[";
+        huge.reserve(200000);
+        for (int i = 0; i < 39000; ++i) {
+            if (i != 0) huge += ',';
+            huge += '0';
+        }
+        huge += "]}],\"max_tokens\":8}";
+        if (!raw_request(port, post_request("/v1/chat/completions", huge), resp))
+            return fail("huge JSON request failed");
+        if (status_of(resp) != 400) return fail("huge JSON body was not rejected with 400");
+
+        std::string deep = "{\"messages\":[{\"role\":\"user\",\"content\":";
+        deep.append(80, '[');
+        deep += '0';
+        deep.append(80, ']');
+        deep += "}],\"max_tokens\":8}";
+        if (!raw_request(port, post_request("/v1/chat/completions", deep), resp))
+            return fail("deep JSON request failed");
+        if (status_of(resp) != 400) return fail("deep JSON body was not rejected with 400");
+        std::printf("PASS: JSON node/depth budgets reject huge array and deep nesting with 400\n");
+    }
+
+    // 9. max_tokens rejects non-finite, out-of-range, fractional, and non-numeric values.
+    {
+        const char* const bad_bodies[] = {
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1e999})",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1e20})",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":0})",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":-1})",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2147483648})",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":32.5})",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":"32"})",
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2049})",
+        };
+        for (const char* bad : bad_bodies) {
+            if (!raw_request(port, post_request("/v1/chat/completions", bad), resp))
+                return fail("invalid max_tokens request failed");
+            if (status_of(resp) != 400) {
+                std::fprintf(stderr, "invalid max_tokens status=%d body=%s\n", status_of(resp),
+                             bad);
+                return fail("invalid max_tokens was not rejected with 400");
+            }
+        }
+        const std::string max_ok_body =
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":2048})";
+        if (!raw_request(port, post_request("/v1/chat/completions", max_ok_body), resp))
+            return fail("upper-bound max_tokens request failed");
+        if (status_of(resp) != 200) return fail("max_tokens upper bound was not accepted");
+        std::printf("PASS: max_tokens validation rejects non-finite/huge/negative/fractional and accepts boundary 2048\n");
+    }
+
+    // 10. Failing streaming generators emit error events, never success terminators.
+    {
+        navisalt::GenerateFn failing = [](const navisalt::ChatRequest&,
+                                          const std::function<bool(const navisalt::GenerationChunk&)>&
+                                              emit) {
+            navisalt::GenerationChunk c;
+            c.text = "partial";
+            c.prompt_tokens = 3;
+            c.completion_tokens = 1;
+            c.stop_reason = "stop";
+            if (!emit(c)) return false;
+            return false;
+        };
+        navisalt::HttpServer fail_server("127.0.0.1", 0, "fail-model", failing);
+        if (!fail_server.start()) return fail("failing server start failed");
+        const int fail_port = fail_server.bound_port();
+
+        const std::string openai_body =
+            R"({"model":"fail-model","messages":[{"role":"user","content":"x"}],"max_tokens":8,"stream":true})";
+        if (!raw_request(fail_port, post_request("/v1/chat/completions", openai_body), resp))
+            return fail("failing OpenAI stream request failed");
+        if (status_of(resp) != 200) return fail("failing OpenAI stream status not 200");
+        if (!contains(resp, "\"error\"")) return fail("failing OpenAI stream missing error event");
+        if (contains(resp, "data: [DONE]")) return fail("failing OpenAI stream sent [DONE]");
+        if (contains(resp, "\"finish_reason\":\"stop\""))
+            return fail("failing OpenAI stream sent finish_reason stop");
+
+        const std::string anthropic_body =
+            R"({"model":"fail-model","messages":[{"role":"user","content":"x"}],"max_tokens":8,"stream":true})";
+        if (!raw_request(fail_port, post_request("/v1/messages", anthropic_body), resp))
+            return fail("failing Anthropic stream request failed");
+        if (status_of(resp) != 200) return fail("failing Anthropic stream status not 200");
+        if (!contains(resp, "event: error")) return fail("failing Anthropic stream missing error event");
+        if (contains(resp, "event: message_stop"))
+            return fail("failing Anthropic stream sent message_stop");
+        if (contains(resp, "event: message_delta"))
+            return fail("failing Anthropic stream sent message_delta");
+        if (contains(resp, "\"stop_reason\":\""))
+            return fail("failing Anthropic stream sent success stop_reason");
+
+        if (!raw_request(fail_port, get_request("/metrics"), resp))
+            return fail("failing server metrics request failed");
+        const std::string mbody = body_of(resp);
+        if (!metric_equals(mbody, "navisalt_requests_error_total", "2"))
+            return fail("failing streams did not record 2 error metrics");
+        fail_server.stop();
+        std::printf("PASS: failing OpenAI/Anthropic streams emit error events without [DONE]/message_stop and record errors\n");
+    }
+
+    // 11. Concurrent HTTP generation overlaps instead of serializing under a global lock.
+    {
+        std::atomic<int> active{0};
+        std::atomic<int> max_active{0};
+        navisalt::GenerateFn slow_gen =
+            [&](const navisalt::ChatRequest&,
+                const std::function<bool(const navisalt::GenerationChunk&)>& emit) {
+                const int now = active.fetch_add(1) + 1;
+                int seen = max_active.load();
+                while (now > seen && !max_active.compare_exchange_weak(seen, now)) {}
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                navisalt::GenerationChunk c;
+                c.text = "ok";
+                c.done = true;
+                c.prompt_tokens = 1;
+                c.completion_tokens = 1;
+                c.stop_reason = "stop";
+                const bool ok = emit(c);
+                active.fetch_sub(1);
+                return ok;
+            };
+        navisalt::HttpServer slow_server("127.0.0.1", 0, "slow-model", slow_gen);
+        if (!slow_server.start()) return fail("slow server start failed");
+        const int slow_port = slow_server.bound_port();
+        std::atomic<int> ok_count{0};
+        std::vector<std::thread> clients;
+        for (int i = 0; i < 2; ++i) {
+            clients.emplace_back([&] {
+                std::string local_resp;
+                const std::string body =
+                    R"({"model":"slow-model","messages":[{"role":"user","content":"x"}],"max_tokens":8})";
+                if (raw_request(slow_port, post_request("/v1/chat/completions", body),
+                                local_resp) &&
+                    status_of(local_resp) == 200) {
+                    ok_count.fetch_add(1);
+                }
+            });
+        }
+        for (std::thread& t : clients) t.join();
+        slow_server.stop();
+        if (ok_count.load() != 2) return fail("concurrent HTTP requests did not both succeed");
+        if (max_active.load() < 2) return fail("HTTP generation requests did not overlap");
+        std::printf("PASS: concurrent HTTP generation overlap max_active=%d\n", max_active.load());
+    }
+
+    // 12. API key auth protects endpoints; /health stays open.
+    {
+        navisalt::HttpServer auth_server("127.0.0.1", 0, "auth-model", gen, "s3cret");
+        if (!auth_server.start()) return fail("authenticated server start failed");
+        const int auth_port = auth_server.bound_port();
+        if (!raw_request(auth_port, get_request("/health"), resp))
+            return fail("auth health request failed");
+        if (status_of(resp) != 200) return fail("auth /health should be unauthenticated");
+
+        if (!raw_request(auth_port, get_request("/metrics"), resp))
+            return fail("auth metrics no-key request failed");
+        if (status_of(resp) != 401) return fail("missing key on /metrics should be 401");
+        if (!raw_request(auth_port, get_request("/v1/models"), resp))
+            return fail("auth models no-key request failed");
+        if (status_of(resp) != 401) return fail("missing key on /v1/models should be 401");
+
+        const std::string chat_body =
+            R"({"messages":[{"role":"user","content":"auth"}],"max_tokens":8})";
+        if (!raw_request(auth_port, post_request("/v1/chat/completions", chat_body), resp))
+            return fail("auth chat no-key request failed");
+        if (status_of(resp) != 401) return fail("missing key on chat should be 401");
+
+        if (!raw_request(auth_port,
+                         post_with_header("/v1/chat/completions", chat_body, "Authorization",
+                                          "Bearer wrong"),
+                         resp))
+            return fail("auth chat wrong-key request failed");
+        if (status_of(resp) != 401) return fail("wrong bearer key should be 401");
+
+        if (!raw_request(auth_port,
+                         get_with_header("/v1/models", "x-api-key", "wrong"), resp))
+            return fail("auth models wrong x-api-key request failed");
+        if (status_of(resp) != 401) return fail("wrong x-api-key should be 401");
+
+        if (!raw_request(auth_port,
+                         get_with_header("/v1/models", "Authorization", "Bearer s3cret"),
+                         resp))
+            return fail("auth models bearer request failed");
+        if (status_of(resp) != 200) return fail("correct bearer key should be 200");
+
+        if (!raw_request(auth_port,
+                         post_with_header("/v1/chat/completions", chat_body, "Authorization",
+                                          "Bearer s3cret"),
+                         resp))
+            return fail("auth chat bearer request failed");
+        if (status_of(resp) != 200) return fail("correct bearer key on chat should be 200");
+
+        if (!raw_request(auth_port,
+                         post_with_header("/v1/chat/completions", chat_body, "x-api-key",
+                                          "s3cret"),
+                         resp))
+            return fail("auth chat x-api-key request failed");
+        if (status_of(resp) != 200) return fail("correct x-api-key on chat should be 200");
+
+        if (!raw_request(auth_port, get_with_header("/metrics", "x-api-key", "s3cret"), resp))
+            return fail("auth metrics keyed request failed");
+        if (status_of(resp) != 200) return fail("correct x-api-key on /metrics should be 200");
+        auth_server.stop();
+        std::printf("PASS: API key auth returns 401 for missing/wrong keys and 200 for Bearer/x-api-key\n");
+    }
+
+    // 13. Non-loopback bind requires a key; with a key it enforces auth.
+    {
+        navisalt::HttpServer open_server("0.0.0.0", 0, "open-model", gen);
+        if (open_server.start()) {
+            open_server.stop();
+            return fail("non-loopback bind without API key should be refused");
+        }
+        navisalt::HttpServer secure_server("0.0.0.0", 0, "public-model", gen, "pubkey");
+        if (!secure_server.start()) return fail("non-loopback bind with API key failed");
+        const int public_port = secure_server.bound_port();
+        if (!raw_request(public_port, get_request("/metrics"), resp))
+            return fail("public no-key metrics request failed");
+        if (status_of(resp) != 401) return fail("public missing key should be 401");
+        if (!raw_request(public_port,
+                         get_with_header("/metrics", "Authorization", "Bearer pubkey"), resp))
+            return fail("public keyed metrics request failed");
+        if (status_of(resp) != 200) return fail("public correct key should be 200");
+        secure_server.stop();
+        std::printf("PASS: non-loopback bind refused without key and authenticated with key\n");
     }
 
     server.stop();
