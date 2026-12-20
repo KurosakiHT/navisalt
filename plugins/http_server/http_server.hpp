@@ -1,0 +1,101 @@
+#ifndef NAVISALT_HTTP_SERVER_HPP
+#define NAVISALT_HTTP_SERVER_HPP
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace navisalt {
+
+struct ChatRequest {
+    enum ApiStyle { OPENAI, ANTHROPIC };
+    std::string model;
+    std::string prompt;
+    int max_tokens = 256;
+    float temperature = 0.0f;
+    bool stream = false;
+    ApiStyle api_style = OPENAI;
+};
+
+struct GenerationChunk {
+    std::string text;
+    bool done = false;
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    std::string stop_reason = "stop";
+};
+
+using GenerateFn =
+    std::function<bool(const ChatRequest& req, const std::function<bool(const GenerationChunk&)>& emit)>;
+
+struct ServerMetrics {
+    std::atomic<uint64_t> requests_total{0};
+    std::atomic<uint64_t> requests_ok{0};
+    std::atomic<uint64_t> requests_error{0};
+    std::atomic<uint64_t> stream_requests{0};
+    std::atomic<uint64_t> active_connections{0};
+    std::atomic<uint64_t> prompt_tokens_total{0};
+    std::atomic<uint64_t> completion_tokens_total{0};
+    std::atomic<uint64_t> openai_requests{0};
+    std::atomic<uint64_t> anthropic_requests{0};
+};
+
+class HttpServer {
+public:
+    HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn);
+    ~HttpServer();
+
+    HttpServer(const HttpServer&) = delete;
+    HttpServer& operator=(const HttpServer&) = delete;
+
+    bool start();
+    void stop();
+    int bound_port() const { return bound_port_; }
+    const ServerMetrics& metrics() const { return metrics_; }
+
+private:
+    void accept_loop();
+    void handle_client(int fd);
+    void handle_request(int fd, const std::string& method, const std::string& path,
+                        const std::string& body);
+    void send_response(int fd, int status, const char* reason, const char* content_type,
+                       const std::string& body);
+    void send_error(int fd, int status, const char* reason, const std::string& message);
+    void finish_status(int status);
+
+    bool generate(const ChatRequest& req,
+                  const std::function<bool(const GenerationChunk&)>& on_chunk,
+                  std::string& out_text, int& prompt_tokens, int& completion_tokens,
+                  std::string& stop_reason);
+
+    void handle_health(int fd);
+    void handle_metrics(int fd);
+    void handle_models(int fd);
+    void handle_chat_completions(int fd, const std::string& body);
+    void handle_messages(int fd, const std::string& body);
+
+    std::string host_;
+    int port_ = 0;
+    int bound_port_ = 0;
+    std::string model_id_;
+    GenerateFn gen_fn_;
+
+    std::atomic<bool> running_{false};
+    int listen_fd_ = -1;
+    std::thread accept_thread_;
+    std::vector<std::thread> workers_;
+    std::mutex clients_mutex_;
+    std::set<int> client_fds_;
+    std::atomic<uint64_t> next_id_{1};
+
+    ServerMetrics metrics_;
+};
+
+} // namespace navisalt
+
+#endif // NAVISALT_HTTP_SERVER_HPP
