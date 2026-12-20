@@ -8,11 +8,14 @@ struct Group {
     float scale;
 };
 static_assert(NAVISALT_A2_BATCH * 9 <= 256);
+constexpr int A2Scores = 2051;
 struct Workspace {
     Group act[512];
     int ids[256];
     float prob[NAVISALT_A2_BATCH * 9];
     float gu[256 * 1024], down[256 * 2048];
+    float sparse[NAVISALT_A2_BATCH * 16 * A2Scores];
+    float sparse_q[NAVISALT_A2_BATCH * 16 * 256];
 };
 struct NavisaltHipA2Ctx {
     hipStream_t stream{};
@@ -646,40 +649,237 @@ __global__ void index_score(A2Index idx, int pos) {
         idx.scores[b * idx.blocks + j] = score;
 }
 // Positive IEEE floats have unsigned integer order. Find the 512th
-// score by radix selection, then compact in time order, breaking ties
-// by earliest block. Only completed blocks participate.
+// score with three wide radix passes, then compact in time order, breaking
+// ties by earliest block. Only completed blocks participate.
 __global__ void index_select(A2Index idx, int pos) {
+    __shared__ unsigned hist[2048];
+    __shared__ int chunk[256];
+    __shared__ unsigned sh_prefix;
+    __shared__ int sh_need;
+    __shared__ int eq_cnt[256], gt_cnt[256], eq_before[256], keep_before[256];
     int b = blockIdx.x, n = (pos + b + 1) / 4, i = threadIdx.x;
     if (pos + b < 2048)
         return;
     auto scores = idx.scores + b * idx.blocks;
-    unsigned cut = 0;
-    for (unsigned bit = 1u << 30; bit; bit >>= 1) {
-        unsigned trial = cut | bit;
-        int count = 0;
-        for (int j = i; j < n; j += 256)
-            count += __float_as_uint(scores[j]) >= trial;
-        if (block_reduce(float(count)) >= 512)
-            cut = trial;
+    unsigned prefix = 0;
+    int need = 512;
+    const int shifts[3] = {21, 10, 0};
+    const int widths[3] = {11, 11, 10};
+    for (int pass = 0; pass < 3; pass++) {
+        int shift = shifts[pass], width = widths[pass];
+        unsigned bin_mask = (1u << width) - 1;
+        for (int k = i; k < 2048; k += 256)
+            hist[k] = 0;
+        __syncthreads();
+        unsigned mask = shift + width >= 32 ? 0u : (~0u << (shift + width));
+        for (int j = i; j < n; j += 256) {
+            unsigned v = __float_as_uint(scores[j]);
+            if ((v & mask) == prefix)
+                atomicAdd(&hist[(v >> shift) & bin_mask], 1u);
+        }
+        __syncthreads();
+        int chunks = (width == 11 ? 2048 : 1024) / 8;
+        if (i < chunks) {
+            unsigned sum = 0;
+            for (int k = 0; k < 8; k++)
+                sum += hist[i * 8 + k];
+            chunk[i] = int(sum);
+        }
+        __syncthreads();
+        if (!i) {
+            int rem = need;
+            unsigned bin = 0;
+            int cidx = 0;
+            for (int c = chunks - 1; c >= 0; c--) {
+                int count = chunk[c];
+                if (count >= rem) {
+                    cidx = c;
+                    break;
+                }
+                rem -= count;
+            }
+            for (int k = 7; k >= 0; k--) {
+                int count = int(hist[cidx * 8 + k]);
+                if (count >= rem) {
+                    bin = unsigned(cidx * 8 + k);
+                    break;
+                }
+                rem -= count;
+            }
+            sh_prefix = prefix | (bin << shift);
+            sh_need = rem;
+        }
+        __syncthreads();
+        prefix = sh_prefix;
+        need = sh_need;
     }
-    int above = 0;
-    for (int j = i; j < n; j += 256)
-        above += __float_as_uint(scores[j]) > cut;
-    int ties = 512 - int(block_reduce(float(above)));
-    if (i >= 32)
-        return;
-    int offset = 0;
-    for (int j = i; j < n + 31; j += 32) {
-        unsigned v = j < n ? __float_as_uint(scores[j]) : 0;
-        bool equal = j < n && v == cut;
-        unsigned eq = __ballot(equal), lower = (1u << i) - 1;
-        bool keep = v > cut || (equal && int(__popc(eq & lower)) < ties);
-        ties -= __popc(eq);
-        unsigned mask = __ballot(keep);
+    unsigned cut = prefix;
+    int start = n * i / 256, end = n * (i + 1) / 256;
+    int eq = 0, gt = 0;
+    for (int j = start; j < end; j++) {
+        unsigned v = __float_as_uint(scores[j]);
+        eq += v == cut;
+        gt += v > cut;
+    }
+    eq_cnt[i] = eq;
+    gt_cnt[i] = gt;
+    int above = int(block_reduce(float(gt)));
+    int ties = 512 - above;
+    if (!i) {
+        int e = 0, k = 0;
+        for (int t = 0; t < 256; t++) {
+            eq_before[t] = e;
+            keep_before[t] = k;
+            int take = min(eq_cnt[t], max(0, ties - e));
+            k += gt_cnt[t] + take;
+            e += eq_cnt[t];
+        }
+    }
+    __syncthreads();
+    int out = keep_before[i], rank = eq_before[i];
+    for (int j = start; j < end; j++) {
+        unsigned v = __float_as_uint(scores[j]);
+        bool equal = v == cut;
+        bool keep = v > cut || (equal && rank < ties);
+        if (equal)
+            rank++;
         if (keep)
-            idx.selected[b * 512 + offset + __popc(mask & lower)] = 4 * j;
-        offset += __popc(mask);
+            idx.selected[b * 512 + out++] = 4 * j;
     }
+}
+// Split the causal/sparse decode across CUs while preserving the previous
+// per-head arithmetic order: dot products keep one warp per key, softmax
+// keeps the 256-thread reduction, and values accumulate in causal order.
+// One index group shares each loaded K row across its eight query heads.
+constexpr int kSparseSplits = 80;
+constexpr int kSparseTile = 16;
+constexpr int kValU = 64;
+__global__ void sparse_query(const float *w, const float *p, float *qbuf, float eps, float theta, int pos) {
+    __shared__ float q[256];
+    int i = threadIdx.x, h = blockIdx.x, b = blockIdx.y;
+    int count0 = pos + b + 1;
+    bool sparse = count0 > 2048;
+    const float *pp = p + b * 9216 + h * 512;
+    float x = pp[i];
+    x = x * rsqrtf(block_reduce(x * x) / 256 + eps) * w[i];
+    q[i] = x;
+    __syncthreads();
+    if (i < 64) {
+        float a = (pos + b) * powf(theta, -float(i % 32) / 32);
+        x = x * cosf(a) + (i < 32 ? -1 : 1) * q[i ^ 32] * sinf(a);
+    }
+    __syncthreads();
+    if (sparse) {
+        float peak = block_reduce<true>(fabsf(x));
+        if (peak > 1e-12f)
+            x = rintf(x * (127.f / peak)) * (peak / 127.f);
+    }
+    qbuf[(size_t(b) * 16 + h) * 256 + i] = x;
+}
+__device__ int sparse_slot(const int *blocks, bool sparse, int tail, int j) {
+    return sparse ? (j < 2048 ? blocks[j / 4] + j % 4 : tail + j - 2048) : j;
+}
+__global__ void sparse_scores(const A2KV *kv, const float *qbuf, float *scores, const int *selected,
+                              int pos) {
+    __shared__ float qs[8][256];
+    __shared__ __align__(8) uint2 kt[kSparseTile][32];
+    __shared__ float kscale[kSparseTile];
+    int i = threadIdx.x, warp = i / 32, lane = i % 32;
+    int group = blockIdx.y, b = blockIdx.z, split = blockIdx.x;
+    int h = group * 8 + warp;
+    const float *qb = qbuf + size_t(b) * 16 * 256;
+    for (int k = 0; k < 8; k++)
+        qs[k][i] = qb[(group * 8 + k) * 256 + i];
+    int count0 = pos + b + 1;
+    bool sparse = count0 > 2048;
+    int tail = count0 / 4 * 4;
+    int count = sparse ? 2048 + count0 % 4 : count0;
+    const int *blocks = selected + b * 512;
+    int start = count * split / kSparseSplits;
+    int end = count * (split + 1) / kSparseSplits;
+    __syncthreads();
+    float *dst = scores + (size_t(b) * 16 + h) * A2Scores;
+    for (int base = start; base < end; base += kSparseTile) {
+        int ntok = min(kSparseTile, end - base);
+        int c = i % 32, t0 = i / 32;
+        if (t0 < ntok) {
+            int slot = sparse_slot(blocks, sparse, tail, base + t0);
+            kt[t0][c] = *reinterpret_cast<const uint2 *>(kv[slot].k + group * 256 + c * 8);
+        }
+        if (t0 + 8 < ntok) {
+            int slot = sparse_slot(blocks, sparse, tail, base + t0 + 8);
+            kt[t0 + 8][c] = *reinterpret_cast<const uint2 *>(kv[slot].k + group * 256 + c * 8);
+        }
+        if (i < ntok) {
+            int slot = sparse_slot(blocks, sparse, tail, base + i);
+            kscale[i] = kv[slot].ks[group];
+        }
+        __syncthreads();
+        for (int t = 0; t < ntok; t++) {
+            const int8_t *k = reinterpret_cast<const int8_t *>(kt[t]);
+            float dot = 0;
+            for (int d = lane; d < 256; d += 32)
+                dot += qs[warp][d] * k[d];
+            dot = wave_sum(dot);
+            if (!lane)
+                dst[base + t] = dot * kscale[t] / 16;
+        }
+        __syncthreads();
+    }
+}
+__global__ void sparse_softmax(const A2KV *kv, float *scores, const int *selected, int pos) {
+    int i = threadIdx.x, h = blockIdx.x, b = blockIdx.y;
+    int count0 = pos + b + 1;
+    bool sparse = count0 > 2048;
+    int tail = count0 / 4 * 4;
+    int count = sparse ? 2048 + count0 % 4 : count0;
+    int g = h / 8;
+    const int *blocks = selected + b * 512;
+    float *s = scores + (size_t(b) * 16 + h) * A2Scores;
+    float peak = -INFINITY;
+    for (int j = i; j < count; j += 256)
+        peak = fmaxf(peak, s[j]);
+    peak = block_reduce<true>(peak);
+    float mass = 0;
+    for (int j = i; j < count; j += 256)
+        mass += s[j] = expf(s[j] - peak);
+    mass = block_reduce(mass);
+    for (int j = i; j < count; j += 256) {
+        int slot = sparse ? (j < 2048 ? blocks[j / 4] + j % 4 : tail + j - 2048) : j;
+        s[j] = s[j] / mass * kv[slot].vs[g];
+    }
+}
+__global__ void sparse_values(const A2KV *kv, const float *scores, const float *p, float *out,
+                              const int *selected, int pos) {
+    int i = blockIdx.x * 64 + threadIdx.x, h = blockIdx.y, b = blockIdx.z;
+    int count0 = pos + b + 1;
+    bool sparse = count0 > 2048;
+    int tail = count0 / 4 * 4;
+    int count = sparse ? 2048 + count0 % 4 : count0;
+    int g = h / 8;
+    const int *blocks = selected + b * 512;
+    const float *s = scores + (size_t(b) * 16 + h) * A2Scores;
+    float y = 0;
+    int j = 0;
+    if (sparse) {
+        for (; j < 2048; j += kValU) {
+            float vv[kValU], pp[kValU];
+#pragma unroll
+            for (int k = 0; k < kValU; k++) {
+                int slot = blocks[(j + k) / 4] + k % 4;
+                vv[k] = float(kv[slot].v[g * 256 + i]);
+                pp[k] = s[j + k];
+            }
+#pragma unroll
+            for (int k = 0; k < kValU; k++)
+                y += pp[k] * vv[k];
+        }
+    }
+    for (; j < count; j++) {
+        int slot = sparse ? tail + j - 2048 : j;
+        y += s[j] * kv[slot].v[g * 256 + i];
+    }
+    out[b * 4096 + h * 256 + i] = y * sigmoid(p[b * 9216 + h * 512 + 256 + i]);
 }
 template <bool indexed>
 __global__ void attention(const A2KV *kv, const float *w, const float *p, float *out, float eps, float theta,
@@ -856,6 +1056,11 @@ int navisalt_a2_indexed_attention(Ctx *c, A2Index idx, const float *mixed, A2KV 
     index_score<<<dim3((pos + n + 31) / 32, n), 256, 0, s>>>(idx, pos);
     index_select<<<n, 256, 0, s>>>(idx, pos);
     kv_pack<<<dim3(2, n), 256, 0, s>>>(kv, kn, p, eps, theta, pos);
-    attention<true><<<dim3(16, n), 256, 0, s>>>(kv, qn, p, out, eps, theta, pos, idx.selected);
+    auto scores = c->w->sparse;
+    auto qbuf = c->w->sparse_q;
+    sparse_query<<<dim3(16, n), 256, 0, s>>>(qn, p, qbuf, eps, theta, pos);
+    sparse_scores<<<dim3(kSparseSplits, 2, n), 256, 0, s>>>(kv, qbuf, scores, idx.selected, pos);
+    sparse_softmax<<<dim3(16, n), 256, 0, s>>>(kv, scores, idx.selected, pos);
+    sparse_values<<<dim3(4, 16, n), 64, 0, s>>>(kv, scores, p, out, idx.selected, pos);
     return hipGetLastError();
 }

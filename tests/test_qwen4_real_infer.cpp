@@ -1,7 +1,9 @@
 #include "qwen4_real_runtime.hpp"
 #include "../plugins/hip_a2/hip_a2_api.h"
+#include <algorithm>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <vector>
 using namespace navisalt::qwen4;
@@ -87,9 +89,273 @@ static void test_sparse_qsa() {
         check(navisalt_hip_a2_free(ctx, p));
     navisalt_hip_a2_destroy(ctx);
 }
+
+static uint16_t f16_bits(float x) {
+    _Float16 h = _Float16(x);
+    uint16_t u;
+    std::memcpy(&u, &h, 2);
+    return u;
+}
+static float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
+
+// Sparse QSA rules and parity at a context that crosses a four-token block:
+// ties pick the earliest blocks, top-512 selection respects the boundary tie,
+// causal batch rows never read an incomplete future block, and the split HIP
+// kernels match the prior single-head arithmetic described by the scalar
+// reference. Batch n=4 is also checked against four n=1 launches.
+static void test_sparse_qsa_rules() {
+    constexpr int D = 2048, H128 = 128, B = 4, pos = 4094, blocks = 1024;
+    constexpr float eps = 1e-6f, theta = 10000.f;
+    NavisaltHipA2Ctx *ctx = nullptr;
+    auto check = [](int status) {
+        if (status)
+            throw std::runtime_error("HIP sparse QSA rules test failed");
+    };
+    check(navisalt_hip_a2_create(&ctx));
+    std::vector<void *> buffers;
+    auto upload = [&]<class T>(const std::vector<T> &v) {
+        void *p = nullptr;
+        size_t bytes = v.size() * sizeof(T);
+        check(navisalt_hip_a2_malloc(ctx, &p, bytes));
+        buffers.push_back(p);
+        check(navisalt_hip_a2_h2d(ctx, p, v.data(), bytes));
+        return static_cast<T *>(p);
+    };
+
+    // Indexer weights: every query head and key row projects the first mixed
+    // coordinate to one. Only dims >= 64 survive index rope, so pool keys
+    // built there have position-independent scores across the batch.
+    std::vector<uint16_t> kweight(H128 * D, 0), qweight(512 * D, 0);
+    for (int r = 0; r < H128; r++)
+        kweight[r * D] = 0x3f80;
+    for (int r = 0; r < 512; r++)
+        qweight[r * D] = 0x3f80;
+    std::vector<float> mixed(B * D, 0);
+    for (int b = 0; b < B; b++)
+        mixed[b * D] = 1.f;
+    std::vector<float> norm128(128, 1.f), norm256(256, 1.f);
+    std::vector<uint16_t> pool(blocks * 128, 0);
+    std::vector<float> raw(32 * 128, 0), query(B * 512, 0), scores(B * blocks, 0);
+    std::vector<int> selected(B * 512, -1);
+    std::vector<A2KV> kv(blocks * 4);
+    std::memset(kv.data(), 0, kv.size() * sizeof(A2KV));
+    std::vector<float> p(B * 9216, 0), out(B * 4096, 0);
+
+    auto dk = upload(kweight), dq = upload(qweight);
+    auto dkn = upload(norm128), dqn = upload(norm128);
+    auto dpool = upload(pool);
+    auto draw = upload(raw), dquery = upload(query), dscores = upload(scores);
+    auto dselected = upload(selected);
+    auto dmixed = upload(mixed);
+    auto dkv = upload(kv);
+    auto dkn256 = upload(norm256), dqn256 = upload(norm256);
+    auto dp = upload(p), dout = upload(out);
+    A2Index idx{dk, dq, dkn, dqn, dpool, draw, dquery, dscores, dselected, blocks};
+
+    auto set_pool = [&](int kind) {
+        for (int j = 0; j < blocks; j++) {
+            float factor = 1.f;
+            if (kind == 1)
+                factor = (j >= 511 && j <= 766) ? 10.f : 1.f;
+            else if (kind == 2)
+                factor = (j + 1) * 0.0005f;
+            for (int d = 64; d < 128; d++)
+                pool[j * 128 + d] = f16_bits(factor);
+        }
+        check(navisalt_hip_a2_h2d(ctx, dpool, pool.data(), pool.size() * 2));
+        std::fill(selected.begin(), selected.end(), -1);
+        check(navisalt_hip_a2_h2d(ctx, dselected, selected.data(), selected.size() * 4));
+        check(navisalt_hip_a2_h2d(ctx, draw, raw.data(), raw.size() * 4));
+    };
+    auto run = [&](int position, int n) {
+        check(navisalt_a2_indexed_attention(ctx, idx, dmixed, dkv, dqn256, dkn256, dp, dout, eps, theta,
+                                            position, n));
+    };
+    auto get_selected = [&]() {
+        check(navisalt_hip_a2_d2h(ctx, selected.data(), dselected, selected.size() * 4));
+    };
+    auto expect = [&](const char *why, int b, int k, int got) {
+        if (got != 4 * k)
+            throw std::runtime_error(std::string("QSA selection ") + why + " b=" + std::to_string(b) +
+                                     " j=" + std::to_string(k) + " got=" + std::to_string(got));
+    };
+
+    // All scores tie: earliest 512 completed blocks win.
+    set_pool(0);
+    run(pos, 1);
+    get_selected();
+    for (int k = 0; k < 512; k++)
+        expect("ties", 0, k, selected[k]);
+
+    // 256 high blocks plus the earliest 256 of the cutoff tie.
+    set_pool(1);
+    run(pos, 1);
+    get_selected();
+    for (int k = 0; k < 512; k++)
+        expect("cutoff tie", 0, k < 256 ? k : k + 255, selected[k]);
+
+    // Strictly increasing scores: highest 512 blocks, emitted in time order.
+    set_pool(2);
+    run(pos, 1);
+    get_selected();
+    for (int k = 0; k < 512; k++)
+        expect("top-k", 0, k + 511, selected[k]);
+
+    // Batch rows b=0..2 must stop before block 1023; row b=3 completes it.
+    run(4092, 4);
+    get_selected();
+    for (int b = 0; b < 3; b++)
+        for (int k = 0; k < 512; k++)
+            if (selected[b * 512 + k] != 4 * (511 + k))
+                throw std::runtime_error("Future block leaked into causal row");
+    for (int k = 0; k < 512; k++)
+        if (selected[3 * 512 + k] != 4 * (512 + k))
+            throw std::runtime_error("Completed block missing from causal row");
+
+    // Attention parity with the prior scalar order on real values, including
+    // the unpooled tail and the four new KV slots packed by this batch.
+    for (int i = 0; i < B * 9216; i++)
+        p[i] = float((i * 37 + 101) % 1001 - 500) / 500.f;
+    for (int t = 0; t < blocks * 4; t++)
+        for (int h = 0; h < 2; h++) {
+            kv[t].ks[h] = .01f + .0005f * (t % 11);
+            kv[t].vs[h] = .02f + .0003f * (t % 7);
+            for (int d = 0; d < 256; d++) {
+                kv[t].k[h * 256 + d] = int8_t((t * 13 + h * 29 + d * 7) % 251 - 125);
+                kv[t].v[h * 256 + d] = int8_t((t * 17 + h * 23 + d * 11) % 253 - 126);
+            }
+        }
+    set_pool(2);
+    check(navisalt_hip_a2_h2d(ctx, dp, p.data(), p.size() * 4));
+    check(navisalt_hip_a2_h2d(ctx, dkv, kv.data(), kv.size() * sizeof(A2KV)));
+    run(4092, 4);
+    std::vector<int> batch_sel(B * 512);
+    std::vector<float> batch_out(B * 4096);
+    std::vector<A2KV> new_slots(B);
+    check(navisalt_hip_a2_d2h(ctx, batch_sel.data(), dselected, batch_sel.size() * 4));
+    check(navisalt_hip_a2_d2h(ctx, batch_out.data(), dout, batch_out.size() * 4));
+    check(navisalt_hip_a2_d2h(ctx, new_slots.data(), dkv + 4092, new_slots.size() * sizeof(A2KV)));
+    for (int b = 0; b < 4; b++)
+        for (int k = 0; k < 512; k++) {
+            int expected = 4 * (b == 3 ? 512 + k : 511 + k);
+            if (batch_sel[b * 512 + k] != expected)
+                throw std::runtime_error("Causal attention selected mismatch");
+        }
+    // Put the batch-packed slots into the host KV view for the scalar check.
+    std::copy(new_slots.begin(), new_slots.end(), kv.begin() + 4092);
+
+    double err = 0, base = 0, peak_err = 0;
+    for (int b = 0; b < B; b++) {
+        int count0 = 4092 + b + 1;
+        int tail = count0 / 4 * 4;
+        int count = 2048 + count0 % 4;
+        for (int h = 0; h < 16; h++) {
+            float qn[256], base_q[256];
+            const float *pp = p.data() + b * 9216 + h * 512;
+            double sq = 0;
+            for (int i = 0; i < 256; i++)
+                sq += double(pp[i]) * pp[i];
+            float scale = float(1.0 / std::sqrt(sq / 256 + eps));
+            for (int i = 0; i < 256; i++)
+                base_q[i] = pp[i] * scale * norm256[i];
+            for (int i = 0; i < 256; i++) {
+                float x = base_q[i];
+                if (i < 64) {
+                    float a = (4092 + b) * std::pow(theta, -float(i % 32) / 32);
+                    x = base_q[i] * std::cos(a) +
+                        (i < 32 ? -1.f : 1.f) * base_q[i ^ 32] * std::sin(a);
+                }
+                qn[i] = x;
+            }
+            float pe = 0;
+            for (int i = 0; i < 256; i++)
+                pe = std::max(pe, std::abs(qn[i]));
+            if (pe > 1e-12f)
+                for (int i = 0; i < 256; i++)
+                    qn[i] = std::nearbyint(qn[i] * (127.f / pe)) * (pe / 127.f);
+            std::vector<float> sc(count);
+            int g = h / 8;
+            for (int j = 0; j < count; j++) {
+                int slot = j < 2048 ? batch_sel[b * 512 + j / 4] + j % 4 : tail + j - 2048;
+                float dot = 0;
+                for (int d = 0; d < 256; d++)
+                    dot += qn[d] * float(kv[slot].k[g * 256 + d]);
+                sc[j] = dot * kv[slot].ks[g] / 16;
+            }
+            float peak = *std::max_element(sc.begin(), sc.end()), mass = 0;
+            for (float &x : sc) {
+                x = std::exp(x - peak);
+                mass += x;
+            }
+            for (int j = 0; j < count; j++) {
+                int slot = j < 2048 ? batch_sel[b * 512 + j / 4] + j % 4 : tail + j - 2048;
+                sc[j] = sc[j] / mass * kv[slot].vs[g];
+            }
+            for (int d = 0; d < 256; d++) {
+                float y = 0;
+                for (int j = 0; j < count; j++) {
+                    int slot = j < 2048 ? batch_sel[b * 512 + j / 4] + j % 4 : tail + j - 2048;
+                    y += sc[j] * float(kv[slot].v[g * 256 + d]);
+                }
+                float value = y * sigmoid(pp[256 + d]);
+                int off = b * 4096 + h * 256 + d;
+                double e = std::abs(double(batch_out[off]) - value);
+                err += e * e;
+                base += double(value) * value;
+                peak_err = std::max(peak_err, e);
+            }
+        }
+    }
+    double rel = std::sqrt(err / std::max(base, 1e-30));
+    if (!(rel < 1e-3 && peak_err < 2e-3))
+        throw std::runtime_error("Sparse QSA attention parity failed: rel=" + std::to_string(rel) +
+                                 " max=" + std::to_string(peak_err));
+
+    // The same four tokens decoded one at a time must match the verify batch.
+    set_pool(2);
+    for (int t = 0; t < blocks * 4; t++)
+        for (int h = 0; h < 2; h++) {
+            kv[t].ks[h] = .01f + .0005f * (t % 11);
+            kv[t].vs[h] = .02f + .0003f * (t % 7);
+            for (int d = 0; d < 256; d++) {
+                kv[t].k[h * 256 + d] = int8_t((t * 13 + h * 29 + d * 7) % 251 - 125);
+                kv[t].v[h * 256 + d] = int8_t((t * 17 + h * 23 + d * 11) % 253 - 126);
+            }
+        }
+    check(navisalt_hip_a2_h2d(ctx, dkv, kv.data(), kv.size() * sizeof(A2KV)));
+    float seq_peak = 0;
+    double seq_err = 0, seq_base = 0;
+    for (int b = 0; b < B; b++) {
+        check(navisalt_a2_indexed_attention(ctx, idx, dmixed + b * D, dkv, dqn256, dkn256, dp + b * 9216,
+                                            dout + b * 4096, eps, theta, 4092 + b, 1));
+        std::vector<int> sel(512);
+        std::vector<float> got(4096);
+        check(navisalt_hip_a2_d2h(ctx, sel.data(), dselected, sel.size() * 4));
+        check(navisalt_hip_a2_d2h(ctx, got.data(), dout + b * 4096, got.size() * 4));
+        for (int k = 0; k < 512; k++) {
+            if (sel[k] != batch_sel[b * 512 + k])
+                throw std::runtime_error("Batch/sequential sparse selection mismatch");
+        }
+        for (int i = 0; i < 4096; i++) {
+            double e = std::abs(double(got[i]) - batch_out[b * 4096 + i]);
+            seq_peak = std::max(seq_peak, float(e));
+            seq_err += e * e;
+            seq_base += double(batch_out[b * 4096 + i]) * batch_out[b * 4096 + i];
+        }
+    }
+    double seq_rel = std::sqrt(seq_err / std::max(seq_base, 1e-30));
+    if (!(seq_rel < 1e-5 && seq_peak < 1e-4))
+        throw std::runtime_error("Batch/sequential sparse parity failed: rel=" + std::to_string(seq_rel) +
+                                 " max=" + std::to_string(seq_peak));
+    for (void *ptr : buffers)
+        check(navisalt_hip_a2_free(ctx, ptr));
+    navisalt_hip_a2_destroy(ctx);
+}
+
 int main() try {
     test_argmax();
     test_sparse_qsa();
+    test_sparse_qsa_rules();
     RealRunConfig cfg;
     if (!std::getenv("HOME"))
         throw std::runtime_error("HOME is unset");
