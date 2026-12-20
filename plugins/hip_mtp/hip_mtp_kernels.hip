@@ -1,4 +1,6 @@
 #include "hip_mtp_api.h"
+#include <cmath>
+#include <cstring>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
@@ -6,7 +8,6 @@ namespace {
 constexpr int D = NAVISALT_MTP_D;
 constexpr int H = NAVISALT_MTP_H;
 constexpr int W = NAVISALT_MTP_WIDTH;
-constexpr size_t MAT = NAVISALT_MTP_MATRIX_BYTES;
 #define TRY(expr)                                                                                            \
     do {                                                                                                     \
         auto status = (expr);                                                                                \
@@ -389,22 +390,37 @@ __global__ void route_select_kernel(const float *scores, const float *shexp_gate
     if (!i)
         weights[8] = sigmoid(gate);
 }
+__device__ __forceinline__ float q4_value(const uint8_t *block, int lane) {
+    int nib = (block[2 + (lane >> 1)] >> ((lane & 1) * 4)) & 0xF;
+    int q = (nib ^ 8) - 8;
+    return __half2float(*reinterpret_cast<const __half *>(block)) * float(q);
+}
 __global__ void moe_gate_up_kernel(NavisaltMtpWeights w, const float *mixed, const int *ids,
                                    float *inter) {
     int r = blockIdx.x, e = blockIdx.y, lane = threadIdx.x;
-    int id = e < 8 ? ids[e] : -1;
-    const uint8_t *gate = e < 8 ? w.exp_gate + size_t(id) * MAT : w.sh_g;
-    const uint8_t *up = e < 8 ? w.exp_up + size_t(id) * MAT : w.sh_u;
     int blocks = D / 32;
-    const uint8_t *pg = gate + size_t(r) * blocks * 34;
-    const uint8_t *pu = up + size_t(r) * blocks * 34;
     float sg = 0, su = 0;
-    for (int b = 0; b < blocks; b++, pg += 34, pu += 34) {
-        float scg = __half2float(*reinterpret_cast<const __half *>(pg));
-        float scu = __half2float(*reinterpret_cast<const __half *>(pu));
-        float xv = mixed[32 * b + lane];
-        sg += scg * float(int8_t(pg[2 + lane])) * xv;
-        su += scu * float(int8_t(pu[2 + lane])) * xv;
+    if (e < 8) {
+        int id = ids[e];
+        const uint8_t *pg = w.exp_gate + size_t(id) * NAVISALT_MTP_Q4_MATRIX_BYTES +
+                            size_t(r) * blocks * NAVISALT_MTP_Q4_BLOCK_BYTES;
+        const uint8_t *pu = w.exp_up + size_t(id) * NAVISALT_MTP_Q4_MATRIX_BYTES +
+                            size_t(r) * blocks * NAVISALT_MTP_Q4_BLOCK_BYTES;
+        for (int b = 0; b < blocks; b++) {
+            float xv = mixed[32 * b + lane];
+            sg += q4_value(pg + b * NAVISALT_MTP_Q4_BLOCK_BYTES, lane) * xv;
+            su += q4_value(pu + b * NAVISALT_MTP_Q4_BLOCK_BYTES, lane) * xv;
+        }
+    } else {
+        const uint8_t *pg = w.sh_g + size_t(r) * blocks * 34;
+        const uint8_t *pu = w.sh_u + size_t(r) * blocks * 34;
+        for (int b = 0; b < blocks; b++, pg += 34, pu += 34) {
+            float scg = __half2float(*reinterpret_cast<const __half *>(pg));
+            float scu = __half2float(*reinterpret_cast<const __half *>(pu));
+            float xv = mixed[32 * b + lane];
+            sg += scg * float(int8_t(pg[2 + lane])) * xv;
+            su += scu * float(int8_t(pu[2 + lane])) * xv;
+        }
     }
     sg = wave_sum(sg);
     su = wave_sum(su);
@@ -413,15 +429,21 @@ __global__ void moe_gate_up_kernel(NavisaltMtpWeights w, const float *mixed, con
 }
 __global__ void moe_down_kernel(NavisaltMtpWeights w, const int *ids, const float *inter, float *out) {
     int r = blockIdx.x, e = blockIdx.y, lane = threadIdx.x;
-    int id = e < 8 ? ids[e] : -1;
-    const uint8_t *down = e < 8 ? w.exp_down + size_t(id) * MAT : w.sh_d;
     int blocks = W / 32;
-    const uint8_t *row = down + size_t(r) * blocks * 34;
     const float *x = inter + e * W;
     float sum = 0;
-    for (int b = 0; b < blocks; b++, row += 34) {
-        float sc = __half2float(*reinterpret_cast<const __half *>(row));
-        sum += sc * float(int8_t(row[2 + lane])) * x[32 * b + lane];
+    if (e < 8) {
+        int id = ids[e];
+        const uint8_t *row = w.exp_down + size_t(id) * NAVISALT_MTP_Q4_MATRIX_BYTES +
+                             size_t(r) * blocks * NAVISALT_MTP_Q4_BLOCK_BYTES;
+        for (int b = 0; b < blocks; b++)
+            sum += q4_value(row + b * NAVISALT_MTP_Q4_BLOCK_BYTES, lane) * x[32 * b + lane];
+    } else {
+        const uint8_t *row = w.sh_d + size_t(r) * blocks * 34;
+        for (int b = 0; b < blocks; b++, row += 34) {
+            float sc = __half2float(*reinterpret_cast<const __half *>(row));
+            sum += sc * float(int8_t(row[2 + lane])) * x[32 * b + lane];
+        }
     }
     sum = wave_sum(sum);
     if (!lane)
@@ -487,7 +509,108 @@ __global__ void argmax_conf_kernel(const float *logits, int vocab, NavisaltMtpRe
     if (!t)
         result->conf = sd[0] > 0 ? float(1.0 / sd[0]) : 0.f;
 }
+
+float host_half_to_float(uint16_t h) {
+    uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t out;
+    if (!exp) {
+        if (!mant) {
+            out = sign;
+        } else {
+            int e = -14;
+            while (!(mant & 0x400u)) {
+                mant <<= 1;
+                e--;
+            }
+            mant &= 0x3FFu;
+            out = sign | (uint32_t(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &out, sizeof f);
+    return f;
+}
+uint16_t host_float_to_half(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, sizeof x);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    uint32_t exp = (x >> 23) & 0xFFu;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 0xFFu)
+        return uint16_t(sign | 0x7C00u | (mant ? 0x0200u | (mant >> 13) : 0u));
+    int he = int(exp) - 127 + 15;
+    if (he <= 0) {
+        if (he < -10)
+            return uint16_t(sign);
+        mant |= 0x800000u;
+        int shift = 14 - he;
+        uint32_t hm = mant >> shift;
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (hm & 1u)))
+            hm++;
+        return uint16_t(sign | hm);
+    }
+    if (he >= 31)
+        return uint16_t(sign | 0x7C00u);
+    uint32_t hm = mant >> 13;
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1u))) {
+        hm++;
+        if (hm == 0x400u) {
+            hm = 0;
+            he++;
+            if (he >= 31)
+                return uint16_t(sign | 0x7C00u);
+        }
+    }
+    return uint16_t(sign | (uint32_t(he) << 10) | hm);
+}
 } // namespace
+
+int navisalt_mtp_pack_q4_host(const uint8_t *src_q8, uint8_t *dst_q4, size_t nblocks) {
+    if ((!src_q8 || !dst_q4) && nblocks)
+        return hipErrorInvalidValue;
+    for (size_t b = 0; b < nblocks; b++) {
+        const uint8_t *src = src_q8 + b * 34;
+        uint8_t *dst = dst_q4 + b * NAVISALT_MTP_Q4_BLOCK_BYTES;
+        uint16_t scale_bits = uint16_t(src[0]) | uint16_t(uint16_t(src[1]) << 8);
+        float src_scale = host_half_to_float(scale_bits);
+        const int8_t *q = reinterpret_cast<const int8_t *>(src + 2);
+        int peak = 0;
+        for (int i = 0; i < 32; i++) {
+            int v = q[i];
+            int a = v < 0 ? -v : v;
+            if (a > peak)
+                peak = a;
+        }
+        float out_scale = src_scale * (float(peak) / 7.f);
+        uint16_t out_bits = (peak && std::isfinite(out_scale)) ? host_float_to_half(out_scale) : 0u;
+        float half_scale = host_half_to_float(out_bits);
+        dst[0] = uint8_t(out_bits);
+        dst[1] = uint8_t(out_bits >> 8);
+        if (peak == 0 || !half_scale || !std::isfinite(half_scale)) {
+            std::memset(dst + 2, 0, 16);
+            continue;
+        }
+        float ratio = src_scale / half_scale;
+        for (int j = 0; j < 16; j++) {
+            auto quant = [&](int v) {
+                long r = std::lrintf(float(v) * ratio);
+                int c = int(r < -7 ? -7 : (r > 7 ? 7 : r));
+                return uint8_t(c & 0xF);
+            };
+            dst[2 + j] = uint8_t(quant(q[2 * j]) | uint8_t(quant(q[2 * j + 1]) << 4));
+        }
+    }
+    return 0;
+}
 
 int navisalt_mtp_embed(void *stream, const uint8_t *row, float *out, int cols) {
     if (!stream || !row || !out || cols <= 0 || cols % 32)

@@ -118,11 +118,13 @@ struct Layer {
     A2Index index{};
 };
 // The draft head shares the trunk embedding and LM head. Its blk.40 weights,
-// routed experts, KV/index caches and K=3 scratch are device-resident and are
-// allocated before the trunk resident-expert budget is computed.
+// 4-bit packed routed experts, KV/index caches and K=3 scratch are
+// device-resident and are allocated before the trunk resident-expert budget
+// is computed.
 struct Mtp {
     static constexpr int width = NAVISALT_MTP_WIDTH;
     static constexpr size_t matrix_bytes = NAVISALT_MTP_MATRIX_BYTES;
+    static constexpr size_t q4_matrix_bytes = NAVISALT_MTP_Q4_MATRIX_BYTES;
     Gpu *gpu = nullptr;
     NavisaltMtpWeights weights{};
     int base = 0;
@@ -163,7 +165,12 @@ struct Mtp {
         auto experts = [&](const char *name) {
             auto t = get(name, 256ULL * width * D, 8);
             require(t.ggml_type == 8 && t.byte_size == 256ULL * matrix_bytes, "Invalid " + t.name);
-            return gpu->alloc<uint8_t>(t.byte_size, t.ptr);
+            std::vector<uint8_t> packed(256ULL * q4_matrix_bytes);
+            for (int e = 0; e < 256; e++)
+                check(navisalt_mtp_pack_q4_host(t.ptr + size_t(e) * matrix_bytes,
+                                                packed.data() + size_t(e) * q4_matrix_bytes,
+                                                matrix_bytes / 34));
+            return gpu->alloc<uint8_t>(packed.size(), packed.data());
         };
         weights.hn = f32("nextn.hnorm", H);
         weights.en = f32("nextn.enorm", D);

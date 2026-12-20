@@ -6,8 +6,14 @@ extern "C" {
 #endif
 // Device-side helper kernels for trained blk.40 NextN MTP drafting.
 // All calls enqueue on the supplied HIP stream (passed as void*) and return zero on success.
+// Routed MTP experts use compact signed 4-bit blocks of 32 values:
+// 2-byte binary16 scale followed by 16 nibble bytes (element 2j in the low
+// nibble of byte 2+j, element 2j+1 in its high nibble; nibbles are two's complement).
 enum { NAVISALT_MTP_D = 2048, NAVISALT_MTP_H = 8192, NAVISALT_MTP_WIDTH = 512,
-       NAVISALT_MTP_MATRIX_BYTES = NAVISALT_MTP_WIDTH * NAVISALT_MTP_D / 32 * 34 };
+       NAVISALT_MTP_MATRIX_BYTES = NAVISALT_MTP_WIDTH * NAVISALT_MTP_D / 32 * 34,
+       NAVISALT_MTP_Q4_BLOCK_BYTES = 18,
+       NAVISALT_MTP_Q4_MATRIX_BYTES =
+           NAVISALT_MTP_WIDTH * NAVISALT_MTP_D / 32 * NAVISALT_MTP_Q4_BLOCK_BYTES };
 typedef struct {
     int8_t k[512], v[512];
     float ks[2], vs[2];
@@ -23,8 +29,14 @@ typedef struct {
     const uint8_t *attn_q, *attn_k, *attn_v, *attn_o;
     const uint8_t *sh_g, *sh_u, *sh_d, *head_down, *head_up;
     const uint16_t *idx_k_proj, *idx_q_proj;
+    // Routed expert matrices use NAVISALT_MTP_Q4_MATRIX_BYTES per expert.
     const uint8_t *exp_gate, *exp_up, *exp_down;
 } NavisaltMtpWeights;
+
+// Host-side packing of Q8_0 expert blocks into the compact 4-bit layout.
+// Each input block is 34 bytes (binary16 scale + 32 int8 values); each output
+// block is NAVISALT_MTP_Q4_BLOCK_BYTES (binary16 scale + 16 nibble bytes).
+int navisalt_mtp_pack_q4_host(const uint8_t *src_q8, uint8_t *dst_q4, size_t nblocks);
 
 int navisalt_mtp_embed(void *stream, const uint8_t *row_q8, float *out, int cols);
 int navisalt_mtp_norm(void *stream, const float *x, const float *w, float *y, int n, float eps);
