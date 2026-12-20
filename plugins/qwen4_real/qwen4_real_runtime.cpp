@@ -734,7 +734,8 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     auto &r = *impl;
     require(count > 0 && temp >= 0 && std::isfinite(temp), "Invalid generation parameters");
     require(r.cfg.top_p >= 0.f && r.cfg.top_p <= 1.f && r.cfg.top_k >= 0, "Invalid top_p/top_k");
-    r.rng.seed(r.cfg.seed);
+    if (r.cfg.seed != 0)
+        r.rng.seed(r.cfg.seed);
     auto tokens =
         r.tokenizer.encode(raw ? prompt
                                : "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n" +
