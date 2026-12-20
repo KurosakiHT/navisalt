@@ -19,6 +19,20 @@ struct LoadedPlugin {
         }
         return static_cast<const NavisaltBackendVTable*>(desc->vtable);
     }
+
+    const NavisaltQuantVTable* as_quant() const {
+        if (!desc || desc->kind != NAVISALT_PLUGIN_QUANT) {
+            return nullptr;
+        }
+        return static_cast<const NavisaltQuantVTable*>(desc->vtable);
+    }
+
+    const NavisaltModelVTable* as_model() const {
+        if (!desc || desc->kind != NAVISALT_PLUGIN_MODEL) {
+            return nullptr;
+        }
+        return static_cast<const NavisaltModelVTable*>(desc->vtable);
+    }
 };
 
 class PluginRegistry {
