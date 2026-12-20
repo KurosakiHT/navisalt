@@ -510,6 +510,12 @@ __global__ void convolution(A2Delta l, float *p, float eps, int n) {
         a = b;
         b = c;
         c = d;
+        if (l.saved_conv && j + 1 < n) {
+            auto dst = l.saved_conv + j * 3 * H + i;
+            dst[0] = a;
+            dst[H] = b;
+            dst[2 * H] = c;
+        }
         if (i < 4096)
             v *= rsqrtf(block_reduce(v * v) + eps) * (i < D ? .08838834764831845f : 1.f);
         p[i] = v;
@@ -541,6 +547,9 @@ __global__ void recurrence(A2Delta l, const float *p, const float *ba, float *ou
             float next = fmaf(update, k[j * 32], row[j]);
             sum += next * q[j * 32];
             row[j] = __half2float(__float2half(next));
+            if (l.saved_state && b + 1 < n)
+                reinterpret_cast<__half *>(l.saved_state)[b * 524288 + 128 * r + lane + j * 32] =
+                    __float2half(next);
         }
         sum = wave_sum(sum);
         if (!lane)
@@ -576,10 +585,117 @@ __global__ void kv_pack(A2KV *kv, const float *w, float *p, float eps, float the
     slot.k[h * 256 + i] = ks ? fmaxf(-127.f, fminf(127.f, rintf(x * (1.f / ks)))) : 0;
     slot.v[h * 256 + i] = vs ? fmaxf(-127.f, fminf(127.f, rintf(v * (1.f / vs)))) : 0;
 }
+
+// A verify batch can overwrite up to four rejected raw keys. A 32-slot
+// ring also holds the preceding incomplete block throughout a 16-row launch.
+__global__ void index_project(A2Index idx, const float *mixed, int pos) {
+    int b = blockIdx.y, r = blockIdx.x, i = threadIdx.x;
+    bool key = r < 128;
+    if (!key && pos + b < 2048)
+        return;
+    auto row = key ? idx.k + r * D : idx.q + (r - 128) * D;
+    float sum = 0;
+    for (int j = i; j < D; j += 256)
+        sum += __uint_as_float(unsigned(row[j]) << 16) * mixed[b * D + j];
+    sum = block_reduce(sum);
+    if (!i) {
+        if (key)
+            idx.raw[((pos + b) % 32) * 128 + r] = sum;
+        else
+            idx.query[b * 512 + r - 128] = sum;
+    }
+}
+__global__ void index_norm(A2Index idx, float eps, float theta, int pos) {
+    int b = blockIdx.y, h = blockIdx.x, i = threadIdx.x, t = pos + b;
+    bool key = h == 4;
+    if (key ? t % 4 != 3 : t < 2048)
+        return;
+    float x = 0;
+    if (key) {
+        t -= 3;
+        for (int j = 0; j < 4; j++)
+            x += idx.raw[((t + j) % 32) * 128 + i] * .25f;
+    } else
+        x = idx.query[b * 512 + h * 128 + i];
+    x = x * rsqrtf(block_reduce(x * x) / 128 + eps) * (key ? idx.kn : idx.qn)[i];
+    __shared__ float v[128];
+    v[i] = x;
+    __syncthreads();
+    if (i < 64) {
+        float a = t * powf(theta, -float(i % 32) / 32);
+        x = x * cosf(a) + (i < 32 ? -1 : 1) * v[i ^ 32] * sinf(a);
+    }
+    if (key)
+        reinterpret_cast<__half *>(idx.pool)[t / 4 * 128 + i] = __float2half(x);
+    else
+        idx.query[b * 512 + h * 128 + i] = x;
+}
+__global__ void index_score(A2Index idx, int pos) {
+    int b = blockIdx.y, i = threadIdx.x % 32, j = blockIdx.x * 8 + threadIdx.x / 32;
+    if (pos + b < 2048 || j >= (pos + b + 1) / 4)
+        return;
+    auto k = reinterpret_cast<const __half *>(idx.pool) + j * 128;
+    float score = 0;
+    for (int h = 0; h < 4; h++) {
+        float sum = 0;
+        for (int d = i; d < 128; d += 32)
+            sum += idx.query[b * 512 + h * 128 + d] * __half2float(k[d]);
+        score += fmaxf(0.f, wave_sum(sum));
+    }
+    if (!i)
+        idx.scores[b * idx.blocks + j] = score;
+}
+// Positive IEEE floats have unsigned integer order. Find the 512th
+// score by radix selection, then compact in time order, breaking ties
+// by earliest block. Only completed blocks participate.
+__global__ void index_select(A2Index idx, int pos) {
+    int b = blockIdx.x, n = (pos + b + 1) / 4, i = threadIdx.x;
+    if (pos + b < 2048)
+        return;
+    auto scores = idx.scores + b * idx.blocks;
+    unsigned cut = 0;
+    for (unsigned bit = 1u << 30; bit; bit >>= 1) {
+        unsigned trial = cut | bit;
+        int count = 0;
+        for (int j = i; j < n; j += 256)
+            count += __float_as_uint(scores[j]) >= trial;
+        if (block_reduce(float(count)) >= 512)
+            cut = trial;
+    }
+    int above = 0;
+    for (int j = i; j < n; j += 256)
+        above += __float_as_uint(scores[j]) > cut;
+    int ties = 512 - int(block_reduce(float(above)));
+    if (i >= 32)
+        return;
+    int offset = 0;
+    for (int j = i; j < n + 31; j += 32) {
+        unsigned v = j < n ? __float_as_uint(scores[j]) : 0;
+        bool equal = j < n && v == cut;
+        unsigned eq = __ballot(equal), lower = (1u << i) - 1;
+        bool keep = v > cut || (equal && int(__popc(eq & lower)) < ties);
+        ties -= __popc(eq);
+        unsigned mask = __ballot(keep);
+        if (keep)
+            idx.selected[b * 512 + offset + __popc(mask & lower)] = 4 * j;
+        offset += __popc(mask);
+    }
+}
+template <bool indexed>
 __global__ void attention(const A2KV *kv, const float *w, const float *p, float *out, float eps, float theta,
-                          int pos) {
-    __shared__ float q[256], scores[2048];
+                          int pos, const int *selected) {
+    __shared__ float q[256], scores[indexed ? 2051 : 2048];
     int i = threadIdx.x, b = blockIdx.y, h = blockIdx.x, g = h / 8, count = pos + b + 1;
+    bool sparse = indexed && count > 2048;
+    int tail = count / 4 * 4;
+    __shared__ int blocks[indexed ? 512 : 1];
+    if (sparse) {
+        count = 2048 + count % 4;
+        blocks[i] = selected[b * 512 + i];
+        blocks[i + 256] = selected[b * 512 + i + 256];
+        __syncthreads();
+    }
+    auto slot = [&](int j) { return !sparse ? j : j < 2048 ? blocks[j / 4] + j % 4 : tail + j - 2048; };
     p += b * 9216 + h * 512;
     float x = p[i];
     x = x * rsqrtf(block_reduce(x * x) / 256 + eps) * w[i];
@@ -590,15 +706,20 @@ __global__ void attention(const A2KV *kv, const float *w, const float *p, float 
         x = x * cosf(a) + (i < 32 ? -1 : 1) * q[i ^ 32] * sinf(a);
     }
     __syncthreads();
+    if (sparse) {
+        float peak = block_reduce<true>(fabsf(x));
+        if (peak > 1e-12f)
+            x = rintf(x * (127.f / peak)) * (peak / 127.f);
+    }
     q[i] = x;
     __syncthreads();
     for (int j = i / 32; j < count; j += 8) {
         float dot = 0;
         for (int d = i % 32; d < 256; d += 32)
-            dot += q[d] * kv[j].k[g * 256 + d];
+            dot += q[d] * kv[slot(j)].k[g * 256 + d];
         dot = wave_sum(dot);
         if (!(i % 32))
-            scores[j] = dot * kv[j].ks[g] / 16;
+            scores[j] = dot * kv[slot(j)].ks[g] / 16;
     }
     __syncthreads();
     float peak = -INFINITY, mass = 0;
@@ -609,11 +730,21 @@ __global__ void attention(const A2KV *kv, const float *w, const float *p, float 
         mass += scores[j] = expf(scores[j] - peak);
     mass = block_reduce(mass);
     for (int j = i; j < count; j += 256)
-        scores[j] = scores[j] / mass * kv[j].vs[g];
+        scores[j] = scores[j] / mass * kv[slot(j)].vs[g];
     __syncthreads();
     float y = 0;
-    for (int j = 0; j < count; j++)
-        y += scores[j] * kv[j].v[g * 256 + i];
+    // Fetch multiple scattered micro-blocks before accumulating the
+    // values in causal order. Preserve the single-token reduction order.
+    int j = 0;
+    if (sparse) {
+        for (; j < 2048; j += 16) {
+#pragma unroll
+            for (int k = 0; k < 16; k++)
+                y += scores[j + k] * kv[blocks[(j + k) / 4] + k % 4].v[g * 256 + i];
+        }
+    }
+    for (; j < count; j++)
+        y += scores[j] * kv[slot(j)].v[g * 256 + i];
     out[b * 4096 + h * 256 + i] = y * sigmoid(p[256 + i]);
 }
 __global__ void ple_gate(A2Ple l, float *res, float *k, const float *v, float eps, int pos, int n) {
@@ -692,7 +823,7 @@ int navisalt_a2_attention(Ctx *c, A2KV *kv, const float *qn, const float *kn, fl
     if (!c || n < 1 || n > NAVISALT_A2_BATCH || pos < 0 || pos > 2048 - n)
         return hipErrorInvalidValue;
     kv_pack<<<dim3(2, n), 256, 0, c->stream>>>(kv, kn, p, eps, theta, pos);
-    attention<<<dim3(16, n), 256, 0, c->stream>>>(kv, qn, p, out, eps, theta, pos);
+    attention<false><<<dim3(16, n), 256, 0, c->stream>>>(kv, qn, p, out, eps, theta, pos, nullptr);
     return hipGetLastError();
 }
 int navisalt_a2_ple(Ctx *c, A2Ple l, const float *emb, float *res, float eps, int pos, int n) {
@@ -709,5 +840,22 @@ int navisalt_a2_argmax(Ctx *c, const float *scores, int *token) {
         return hipErrorInvalidValue;
     best_token<false><<<256, 256, 0, c->stream>>>(scores, c->w->ids, token);
     best_token<true><<<1, 256, 0, c->stream>>>(scores, c->w->ids, token);
+    return hipGetLastError();
+}
+
+int navisalt_a2_indexed_attention(Ctx *c, A2Index idx, const float *mixed, A2KV *kv, const float *qn,
+                                  const float *kn, float *p, float *out, float eps, float theta, int pos,
+                                  int n) {
+    if (!c || n < 1 || n > NAVISALT_A2_BATCH || pos < 0 || pos + n > idx.blocks * 4)
+        return hipErrorInvalidValue;
+    auto s = c->stream;
+    index_project<<<dim3(pos + n > 2048 ? 640 : 128, n), 256, 0, s>>>(idx, mixed, pos);
+    index_norm<<<dim3(5, n), 128, 0, s>>>(idx, eps, theta, pos);
+    if (pos + n <= 2048)
+        return navisalt_a2_attention(c, kv, qn, kn, p, out, eps, theta, pos, n);
+    index_score<<<dim3((pos + n + 31) / 32, n), 256, 0, s>>>(idx, pos);
+    index_select<<<n, 256, 0, s>>>(idx, pos);
+    kv_pack<<<dim3(2, n), 256, 0, s>>>(kv, kn, p, eps, theta, pos);
+    attention<true><<<dim3(16, n), 256, 0, s>>>(kv, qn, p, out, eps, theta, pos, idx.selected);
     return hipGetLastError();
 }

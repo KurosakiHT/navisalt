@@ -50,6 +50,9 @@ typedef struct {
     const float *filter, *bias, *a, *norm;
     float *conv;
     uint16_t *state;
+    // Optional snapshots after each non-final token in a verify batch.
+    float *saved_conv;
+    uint16_t *saved_state;
 } A2Delta;
 typedef struct {
     const uint8_t *router, *shared, *hot, *cold;
@@ -79,6 +82,17 @@ int navisalt_a2_moe(NavisaltHipA2Ctx *, A2Experts, const float *mixed, float *re
                     uint64_t seed, int n);
 int navisalt_a2_attention(NavisaltHipA2Ctx *, A2KV *, const float *qn, const float *kn, float *p, float *out,
                           float eps, float theta, int pos, int n);
+typedef struct {
+    const uint16_t *k, *q;
+    const float *kn, *qn;
+    uint16_t *pool;
+    float *raw, *query, *scores;
+    int *selected;
+    int blocks;
+} A2Index;
+int navisalt_a2_indexed_attention(NavisaltHipA2Ctx *, A2Index, const float *mixed, A2KV *, const float *qn,
+                                  const float *kn, float *p, float *out, float eps, float theta, int pos,
+                                  int n);
 int navisalt_a2_ple(NavisaltHipA2Ctx *, A2Ple, const float *emb, float *res, float eps, int pos, int n);
 int navisalt_a2_argmax(NavisaltHipA2Ctx *, const float *scores, int *token);
 #ifdef __cplusplus

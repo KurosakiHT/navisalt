@@ -1,3 +1,4 @@
+#include "../speculation/mtp_speculator.hpp"
 #include "qwen4_real_runtime.hpp"
 #include "../hip_a2/hip_a2_api.h"
 #include "../hip_fused/hip_fused_api.h"
@@ -128,9 +129,196 @@ struct Layer {
     uint8_t *in, *out;
     A2KV *cache = nullptr;
     float *qn = nullptr, *kn = nullptr;
+    A2Index index{};
+};
+struct DraftCache {
     std::vector<A2KV> kv;
-    float raw_keys[4][128];
+    // Retain the incomplete previous block across a rejected K=3 chain.
+    float raw_keys[8][128];
     std::vector<std::array<uint16_t, 128>> pooled;
+};
+// The draft head shares the trunk embedding and LM head. All other weights
+// remain in host memory. A routed expert is three equal-sized Q8 matrices.
+struct Mtp {
+    static constexpr int width = 512;
+    static constexpr size_t matrix_bytes = width * D / 32 * 34;
+    struct Slot {
+        int id = -1;
+        uint64_t age = 0;
+        std::vector<uint8_t> bytes;
+    };
+    std::array<Slot, 128> pool;
+    uint64_t clock = 0;
+    int fd = -1;
+    std::array<uint64_t, 3> offsets;
+    LayerWeightManifest t;
+    DraftCache cache{};
+    TensorRef hn, en, eh, head_norm, head_down, head_up;
+    float hidden[H], mixed[D];
+    std::vector<float> logits = std::vector<float>(V);
+    int threads, base = 0;
+    float eps;
+    explicit Mtp(const Qwen4WeightManifest &model, int nt) : threads(nt), eps(model.rms_eps) {
+        auto get = [&](std::string name, size_t elements, unsigned type = 8) {
+            name = "blk.40." + name + ".weight";
+            for (auto &w : model.gguf.tensors())
+                if (w.name == name) {
+                    size_t size = type == 8 ? elements / 32 * 34 : elements * (type == 30 ? 2 : 4);
+                    auto ptr = model.gguf.tensor_data(w);
+                    require(w.ggml_type == type && size == w.byte_size && ptr, "Invalid " + name);
+                    return TensorRef{name, type, w.dims, model.gguf.data_offset() + w.offset, size, ptr};
+                }
+            throw std::runtime_error("Missing " + name);
+        };
+        hn = get("nextn.hnorm", H, 0);
+        en = get("nextn.enorm", D, 0);
+        eh = get("nextn.eh_proj", 2 * D * D);
+        head_norm = get("nextn.hc_head_norm", H, 0);
+        head_down = get("nextn.hc_head_down", 256 * H);
+        head_up = get("nextn.hc_head_up", H * 256);
+        t.hc_attn_norm = get("hc_attn_norm", H, 0);
+        t.hc_attn_down_inj = get("hc_attn_down_inject", 260 * H);
+        t.hc_attn_up = get("hc_attn_up", H * 256);
+        t.hc_ffn_norm = get("hc_ffn_norm", H, 0);
+        t.hc_ffn_down_inj = get("hc_ffn_down_inject", 260 * H);
+        t.hc_ffn_up = get("hc_ffn_up", H * 256);
+        t.attn_q = get("attn_q", H * D);
+        t.attn_k = get("attn_k", 512 * D);
+        t.attn_v = get("attn_v", 512 * D);
+        t.attn_o = get("attn_output", D * 4096);
+        t.attn_k_norm = get("attn_k_norm", 256, 0);
+        t.attn_q_norm = get("attn_q_norm", 256, 0);
+        t.idx_k_proj = get("indexer.k_proj", 128 * D, 30);
+        t.idx_q_proj = get("indexer.q_proj", 512 * D, 30);
+        t.idx_k_norm = get("indexer.k_norm", 128, 0);
+        t.idx_q_norm = get("indexer.q_norm", 128, 0);
+        t.router = get("ffn_gate_inp", 256 * D, 0);
+        t.shexp_gate_w = get("ffn_gate_inp_shexp", D, 0);
+        t.sh_g = get("ffn_gate_shexp", width * D);
+        t.sh_u = get("ffn_up_shexp", width * D);
+        t.sh_d = get("ffn_down_shexp", width * D);
+        int j = 0;
+        for (auto name : {"ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"})
+            offsets[j++] = get(name, 256 * width * D).abs_offset;
+        fd = open(model.gguf_path.c_str(), O_RDONLY | O_CLOEXEC);
+        require(fd >= 0, "Cannot open MTP experts");
+        posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+    }
+    ~Mtp() {
+        if (fd >= 0)
+            close(fd);
+    }
+    const uint8_t *expert(int id) {
+        auto slot = pool.data();
+        for (auto &s : pool) {
+            if (s.id == id) {
+                s.age = ++clock;
+                return s.bytes.data();
+            }
+            if (s.age < slot->age)
+                slot = &s;
+        }
+        slot->id = -1;
+        slot->bytes.resize(3 * matrix_bytes);
+        for (int j = 0; j < 3; j++) {
+            size_t off = offsets[j] + id * matrix_bytes;
+            require(pread(fd, slot->bytes.data() + j * matrix_bytes, matrix_bytes, off) ==
+                        ssize_t(matrix_bytes),
+                    "MTP expert read failed");
+            posix_fadvise(fd, off, matrix_bytes, POSIX_FADV_DONTNEED);
+        }
+        slot->id = id;
+        slot->age = ++clock;
+        return slot->bytes.data();
+    }
+    void gemv(const uint8_t *w, const float *x, float *y, int rows, int cols) const {
+#pragma omp parallel for num_threads(threads) schedule(static)
+        for (int r = 0; r < rows; r++) {
+            auto p = w + size_t(r) * (cols / 32) * 34;
+            __m256 acc = _mm256_setzero_ps();
+            for (int j = 0; j < cols; j += 32, p += 34) {
+                uint16_t scale;
+                memcpy(&scale, p, 2);
+                __m256 block = _mm256_setzero_ps();
+                for (int k = 0; k < 32; k += 8) {
+                    auto q =
+                        _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(p + 2 + k)));
+                    block = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q), _mm256_loadu_ps(x + j + k), block);
+                }
+                acc = _mm256_fmadd_ps(block, _mm256_set1_ps(_cvtsh_ss(scale)), acc);
+            }
+            auto v = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+            v = _mm_hadd_ps(v, v);
+            y[r] = _mm_cvtss_f32(_mm_hadd_ps(v, v));
+        }
+    }
+    void mix(const TensorRef &weight, const TensorRef &down, const TensorRef &up, float *inject) {
+        float x[H], low[260], gate[H];
+        for (int c = 0; c < H; c += D)
+            norm(hidden + c, fp(weight) + c, x + c, D, eps);
+        gemv(down.ptr, x, low, inject ? 260 : 256, H);
+        for (int j = 0; j < 256; j++) {
+            float a = .25f * low[j];
+            low[j] = a * sigmoid(a);
+        }
+        if (inject)
+            for (int j = 0; j < 4; j++)
+                inject[j] = 2 * sigmoid(.25f * low[256 + j]);
+        gemv(up.ptr, low, gate, H, 256);
+        std::fill_n(mixed, D, 0.f);
+        for (int j = 0; j < H; j++)
+            mixed[j % D] += .25f * x[j] * sigmoid(gate[j]);
+    }
+    void combine(const float *value, const float *inject) {
+        for (int j = 0; j < H; j++)
+            hidden[j] += inject[j / D] * value[j % D];
+    }
+    void prepare(const float *h, const float *embedding, float *p, float *inject, bool prime) {
+        float x[2 * D], normalized[H];
+        norm(h, fp(hn), normalized, H, eps);
+        norm(embedding, fp(en), x, D, eps);
+        for (int j = 0; j < H; j += D) {
+            std::copy_n(normalized + j, D, x + D);
+            gemv(eh.ptr, x, hidden + j, D, 2 * D);
+        }
+        mix(t.hc_attn_norm, t.hc_attn_down_inj, t.hc_attn_up, inject);
+        if (!prime)
+            gemv(t.attn_q.ptr, mixed, p, H, D);
+        gemv(t.attn_k.ptr, mixed, p + H, 512, D);
+        gemv(t.attn_v.ptr, mixed, p + H + 512, 512, D);
+    }
+    void finish(const float *attention, float *inject) {
+        float value[D];
+        gemv(t.attn_o.ptr, attention, value, D, 4096);
+        combine(value, inject);
+        mix(t.hc_ffn_norm, t.hc_ffn_down_inj, t.hc_ffn_up, inject);
+        std::pair<float, int> top[256];
+        auto router = fp(t.router);
+        for (int j = 0; j < 256; j++)
+            top[j] = {dot(router + j * D, mixed, D), j};
+        std::partial_sort(top, top + 8, top + 256, std::greater<>());
+        float mass = 0, peak = top[0].first;
+        for (int j = 0; j < 8; j++)
+            mass += top[j].first = std::exp(top[j].first - peak);
+        std::fill_n(value, D, 0.f);
+        auto accumulate = [&](const uint8_t *g, const uint8_t *u, const uint8_t *d, float weight) {
+            float gate[width], up[width], out[D];
+            gemv(g, mixed, gate, width, D);
+            gemv(u, mixed, up, width, D);
+            for (int j = 0; j < width; j++)
+                gate[j] *= sigmoid(gate[j]) * up[j];
+            gemv(d, gate, out, D, width);
+            for (int j = 0; j < D; j++)
+                value[j] += weight * out[j];
+        };
+        accumulate(t.sh_g.ptr, t.sh_u.ptr, t.sh_d.ptr, sigmoid(dot(fp(t.shexp_gate_w), mixed, D)));
+        for (int j = 0; j < 8; j++) {
+            auto w = expert(top[j].second);
+            accumulate(w, w + matrix_bytes, w + 2 * matrix_bytes, top[j].first / mass);
+        }
+        combine(value, inject);
+        mix(head_norm, head_down, head_up, nullptr);
+    }
 };
 } // namespace
 struct Qwen4RealRuntime::Impl {
@@ -141,12 +329,32 @@ struct Qwen4RealRuntime::Impl {
     Layer layers[40];
     A2Mixer head;
     A2Ple ple{};
+    float *saved_ple = nullptr;
+    static constexpr int state_size = 32 * 128 * 128, conv_size = 3 * H;
+    void copy_device(void *dst, const void *src, size_t size) {
+        check(hipMemcpyAsync(dst, src, size, hipMemcpyDeviceToDevice, gpu.stream));
+    }
+    void rollback(int pos, int kept, int n) {
+        // KV and index caches are addressed by logical position. Their
+        // rejected entries are overwritten before any future causal read.
+        for (auto &l : layers)
+            if (l.delta.state) {
+                copy_device(l.delta.conv, l.delta.saved_conv + (kept - 1) * conv_size,
+                            conv_size * sizeof(float));
+                copy_device(l.delta.state, l.delta.saved_state + (kept - 1) * state_size,
+                            state_size * sizeof(uint16_t));
+            }
+        for (int j = kept; j < n; j++) {
+            int offset = (pos + j) % 9 * H;
+            copy_device(ple.history + offset, saved_ple + offset, H * sizeof(float));
+        }
+    }
     uint8_t *lm;
     uint32_t *sign = nullptr, *candidates = nullptr;
     int32_t *ids;
     static constexpr int B = NAVISALT_A2_BATCH;
     float *residual, *inj, *projections, *context, *emb;
-    float mixed[D]; // CPU sparse indexer for long contexts
+    std::unique_ptr<Mtp> mtp;
     std::vector<float> staging = std::vector<float>(B * H);
     bool sparse = false;
     int resident = 0;
@@ -178,7 +386,7 @@ struct Qwen4RealRuntime::Impl {
         projections = gpu.alloc<float>(B * 12288);
         context = gpu.alloc<float>(B * 4096);
         emb = gpu.alloc<float>(B * D);
-        ids = gpu.alloc<int32_t>(1);
+        ids = gpu.alloc<int32_t>(B);
         lm = gpu.q8(m.output, V, D);
         head = {gpu.upload(m.output_hc_norm, H), gpu.q8(m.output_hc_down, 256, H),
                 gpu.q8(m.output_hc_up, H, 256)};
@@ -220,9 +428,24 @@ struct Qwen4RealRuntime::Impl {
                            gpu.upload(t.ssm_a, 32),
                            gpu.upload(t.ssm_norm, 128),
                            gpu.alloc<float>(3 * H),
-                           gpu.alloc<uint16_t>(32 * 128 * 128)};
+                           gpu.alloc<uint16_t>(32 * 128 * 128),
+                           nullptr,
+                           nullptr};
             } else {
-                l.cache = gpu.alloc<A2KV>(std::min(cfg.max_seq, 2048));
+                l.cache = gpu.alloc<A2KV>(cfg.max_seq);
+                if (cfg.max_seq > 2048) {
+                    auto project = [&](const TensorRef &w, int rows) {
+                        require(w.ggml_type == 30 && w.byte_size == size_t(rows) * D * 2,
+                                "Invalid QSA indexer");
+                        return gpu.alloc(rows * D, reinterpret_cast<const uint16_t *>(w.ptr));
+                    };
+                    int blocks = (cfg.max_seq + 3) / 4;
+                    l.index = {project(t.idx_k_proj, 128),        project(t.idx_q_proj, 512),
+                               gpu.upload(t.idx_k_norm, 128),     gpu.upload(t.idx_q_norm, 128),
+                               gpu.alloc<uint16_t>(blocks * 128), gpu.alloc<float>(32 * 128),
+                               gpu.alloc<float>(B * 512),         gpu.alloc<float>(B * blocks),
+                               gpu.alloc<int>(B * 512),           blocks};
+                }
                 l.qn = gpu.upload(t.attn_q_norm, 256);
                 l.kn = gpu.upload(t.attn_k_norm, 256);
             }
@@ -265,6 +488,14 @@ struct Qwen4RealRuntime::Impl {
             l.moe.stride = t.exp_bytes;
             stride += t.exp_bytes;
         }
+        if (cfg.spec_mode != SpecMode::NONE) {
+            saved_ple = gpu.alloc<float>(9 * H);
+            for (auto &l : layers)
+                if (l.delta.state) {
+                    l.delta.saved_conv = gpu.alloc<float>(4 * conv_size);
+                    l.delta.saved_state = gpu.alloc<uint16_t>(4 * state_size);
+                }
+        }
         size_t available = free_vram(), reserve = size_t(cfg.vram_reserve_mib) << 20;
         require(available > reserve, "Insufficient VRAM for reserve");
         resident = std::min<size_t>(256, (available - reserve) / stride);
@@ -278,6 +509,8 @@ struct Qwen4RealRuntime::Impl {
                 break;
             --resident;
         }
+        if (cfg.spec_mode == SpecMode::MTP)
+            mtp = std::make_unique<Mtp>(m, cfg.threads);
         preload();
     }
     void preload() {
@@ -285,7 +518,9 @@ struct Qwen4RealRuntime::Impl {
         require(fd >= 0, "Cannot open expert cache");
         struct FileGuard {
             int handle;
-            ~FileGuard() { close(handle); }
+            ~FileGuard() {
+                close(handle);
+            }
         } guard{fd};
         std::vector<uint8_t> buf;
         for (int i = 0; i < 40; i++) {
@@ -335,20 +570,20 @@ struct Qwen4RealRuntime::Impl {
     }
     // Beyond the dense window QSA scores complete four-token blocks.
     // Keep the best 512 in causal order, followed by the unpooled tail.
-    std::vector<int> select(Layer &l, const LayerWeightManifest &t, int pos) {
+    std::vector<int> select(DraftCache &l, const LayerWeightManifest &t, int pos) {
         auto project = [&](const TensorRef &w, float *out, int rows) {
             require(w.ggml_type == 30 && w.byte_size == size_t(rows) * D * 2 &&
-                        !quant->gemv_f32(NAVISALT_DTYPE_BF16, w.ptr, mixed, out, rows, D, cfg.threads),
+                        !quant->gemv_f32(NAVISALT_DTYPE_BF16, w.ptr, mtp->mixed, out, rows, D, cfg.threads),
                     "Invalid QSA indexer");
         };
-        project(t.idx_k_proj, l.raw_keys[pos % 4], 128);
+        project(t.idx_k_proj, l.raw_keys[pos % 8], 128);
         if (pos % 4 == 3) {
             float k[128]{};
-            for (auto &row : l.raw_keys)
+            for (int j = pos - 3; j <= pos; j++)
                 for (int i = 0; i < 128; i++)
-                    k[i] += .25f * row[i];
+                    k[i] += .25f * l.raw_keys[j % 8][i];
             norm(k, fp(t.idx_k_norm), k, 128, m.rms_eps);
-            rope(k, pos - 3);
+            rope(k, mtp->base + pos - 3);
             auto &pooled = l.pooled.emplace_back();
             for (int i = 0; i < 128; i++)
                 pooled[i] = _cvtss_sh(k[i], 0);
@@ -359,7 +594,7 @@ struct Qwen4RealRuntime::Impl {
         project(t.idx_q_proj, q, 512);
         for (int i = 0; i < 512; i += 128) {
             norm(q + i, fp(t.idx_q_norm), q + i, 128, m.rms_eps);
-            rope(q + i, pos);
+            rope(q + i, mtp->base + pos);
         }
         std::vector<std::pair<float, int>> blocks;
         for (int b = 0; b < int(l.pooled.size()); b++) {
@@ -383,26 +618,32 @@ struct Qwen4RealRuntime::Impl {
             positions.push_back(j);
         return positions;
     }
-    void qsa(Layer &l, const LayerWeightManifest &t, float *p, float *out, int pos) {
+    void draft_qsa(float *p, float *out, int pos, bool prime) {
+        auto &l = mtp->cache;
+        auto &t = mtp->t;
+        l.pooled.resize(pos / 4);
+        l.kv.resize(pos + 1);
         auto &kv = l.kv[pos];
         for (int h = 0; h < 2; h++) {
             float *k = p + H + h * 256;
             norm(k, fp(t.attn_k_norm), k, 256, m.rms_eps);
-            rope(k, pos);
+            rope(k, mtp->base + pos);
             kv.ks[h] = pack(k, kv.k + h * 256);
             kv.vs[h] = pack(k + 512, kv.v + h * 256);
         }
         auto qw = fp(t.attn_q_norm);
         std::vector<int> positions;
-        if (cfg.max_seq > 2048)
+        if (cfg.max_seq - mtp->base > 2048)
             positions = select(l, t, pos);
+        if (prime)
+            return;
         int count = positions.empty() ? pos + 1 : int(positions.size());
 #pragma omp parallel for num_threads(cfg.threads)
         for (int h = 0; h < 16; h++) {
             int group = h / 8;
             float *q = p + 512 * h, *y = out + 256 * h;
             norm(q, qw, q, 256, m.rms_eps);
-            rope(q, pos);
+            rope(q, mtp->base + pos);
             float scores[2051];
             if (!positions.empty()) {
                 float peak = 0;
@@ -435,6 +676,47 @@ struct Qwen4RealRuntime::Impl {
                 y[d] *= sigmoid(q[256 + d]);
         }
     }
+    // Position p pairs the trunk residual at p with the token at p+1.
+    // Priming needs only the KV projections. Rebuild accepted draft pairs
+    // from verified residuals so chained hidden states never enter history.
+    void draft_forward(const float *h, int token, int pos, bool prime) {
+        float embedding[D], p[9216], inject[4], attention[4096];
+        auto row = m.token_embd.ptr + size_t(token) * (D / 32 * 34);
+        require(!quant->dequant_row_f32(NAVISALT_DTYPE_Q8_0, row, embedding, D), "Bad draft embedding");
+        mtp->prepare(h, embedding, p, inject, prime);
+        draft_qsa(p, attention, pos - mtp->base, prime);
+        if (!prime)
+            mtp->finish(attention, inject);
+    }
+    void prime_pairs(const int32_t *tokens, int pos, int n) {
+        if (n <= 0)
+            return;
+        check(navisalt_hip_a2_d2h(gpu.ctx, staging.data(), residual, n * H * sizeof(float)));
+        for (int j = 0; j < n; j++)
+            if (pos + j >= mtp->base)
+                draft_forward(staging.data() + j * H, tokens[pos + j + 1], pos + j, true);
+    }
+    int chain(int last, int pos, int token, int limit, int32_t *draft, float *conf,
+              const spec::TurboMtpConfig &config) {
+        check(navisalt_hip_a2_d2h(gpu.ctx, mtp->hidden, residual + last * H, H * sizeof(float)));
+        float gates[] = {config.conf_k1, config.conf_k2, config.conf_k3};
+        for (int j = 0; j < limit; j++) {
+            draft_forward(mtp->hidden, token, pos + j, false);
+            check(navisalt_hip_a2_h2d(gpu.ctx, gpu.x, mtp->mixed, D * sizeof(float)));
+            check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, gpu.x, gpu.y, V, D));
+            auto &logits = mtp->logits;
+            check(navisalt_hip_a2_d2h(gpu.ctx, logits.data(), gpu.y, V * sizeof(float)));
+            auto best = std::max_element(logits.begin(), logits.end());
+            double mass = 0;
+            for (float x : logits)
+                mass += std::exp(x - *best);
+            conf[j] = 1. / mass;
+            if (!(conf[j] >= gates[j]))
+                return j;
+            token = draft[j] = best - logits.begin();
+        }
+        return limit;
+    }
     void step(const int32_t *history, int pos, int n, bool profile) {
         auto input = staging.data();
         for (int b = 0; b < n; b++) {
@@ -451,6 +733,8 @@ struct Qwen4RealRuntime::Impl {
             if (profile)
                 check(hipEventRecord(gpu.events[event++], gpu.stream));
         };
+        if (profile && n > 1)
+            copy_device(saved_ple, ple.history, 9 * H * sizeof(float));
         mark();
         for (int i = 0; i < 40; i++) {
             auto &l = layers[i];
@@ -469,20 +753,19 @@ struct Qwen4RealRuntime::Impl {
             check(navisalt_a2_mix(c, l.attn, residual, gpu.x, inj, m.rms_eps, n));
             check(navisalt_a2_dense(c, l.in, gpu.x, projections, t.is_full_attn ? 9216 : 12288, D,
                                     l.gpu_scales->inv_s_attn, a2::layer_seed(i, 0), n));
-            if (!t.is_full_attn)
-                check(navisalt_a2_delta(c, l.delta, gpu.x, projections, context, m.rms_eps, n));
-            else if (!sparse)
+            if (!t.is_full_attn) {
+                auto delta = l.delta;
+                if (!profile || n == 1) {
+                    delta.saved_conv = nullptr;
+                    delta.saved_state = nullptr;
+                }
+                check(navisalt_a2_delta(c, delta, gpu.x, projections, context, m.rms_eps, n));
+            } else if (!sparse)
                 check(navisalt_a2_attention(c, l.cache, l.qn, l.kn, projections, context, m.rms_eps,
                                             m.rope_theta, pos, n));
-            else {
-                float p[9216], out[4096];
-                for (int b = 0; b < n; b++) {
-                    check(navisalt_hip_a2_d2h(c, mixed, gpu.x + b * D, sizeof mixed));
-                    check(navisalt_hip_a2_d2h(c, p, projections + b * 9216, sizeof p));
-                    qsa(l, t, p, out, pos + b);
-                    check(navisalt_hip_a2_h2d(c, context + b * 4096, out, sizeof out));
-                }
-            }
+            else
+                check(navisalt_a2_indexed_attention(c, l.index, gpu.x, l.cache, l.qn, l.kn, projections,
+                                                    context, m.rms_eps, m.rope_theta, pos, n));
             check(navisalt_a2_dense(c, l.out, context, gpu.y, D, 4096, l.gpu_scales->inv_s_out,
                                     a2::layer_seed(i, 1), n));
             check(navisalt_a2_combine(c, residual, gpu.y, inj, n));
@@ -507,6 +790,22 @@ struct Qwen4RealRuntime::Impl {
             stats.moe_ms += interval();
         }
         stats.lm_head_ms += interval();
+    }
+    std::array<int32_t, B> predict_batch(int n, float temp) {
+        std::array<int32_t, B> result{};
+        if (sign || n == 1) {
+            for (int i = 0; i < n; i++)
+                result[i] = predict(temp, i, i + 1 == n);
+        } else {
+            check(navisalt_a2_mix(gpu.ctx, head, residual, gpu.x, nullptr, m.rms_eps, n));
+            for (int i = 0; i < n; i++) {
+                check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, gpu.x + i * D, gpu.y, V, D));
+                check(navisalt_a2_argmax(gpu.ctx, gpu.y, ids + i));
+            }
+            check(hipEventRecord(gpu.events.back(), gpu.stream));
+            check(navisalt_hip_a2_d2h(gpu.ctx, result.data(), ids, n * sizeof(int32_t)));
+        }
+        return result;
     }
     std::vector<float> scores;
     std::mt19937 rng{std::random_device{}()};
@@ -549,13 +848,13 @@ struct Qwen4RealRuntime::Impl {
         return sign ? int(selected[id]) : id;
     }
 };
-Qwen4RealRuntime::Qwen4RealRuntime(const RealRunConfig &cfg) : impl(std::make_unique<Impl>(cfg)) {
-}
+Qwen4RealRuntime::Qwen4RealRuntime(const RealRunConfig &cfg) : impl(std::make_unique<Impl>(cfg)) {}
 Qwen4RealRuntime::~Qwen4RealRuntime() = default;
 void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp, bool raw, std::string *out,
                                 RealRunStats *stats, bool stream) {
     auto &r = *impl;
     require(count > 0 && temp >= 0 && std::isfinite(temp), "Invalid generation parameters");
+    require(r.cfg.spec_mode == SpecMode::NONE || temp == 0, "Speculation requires greedy decoding");
     auto tokens =
         r.tokenizer.encode(raw ? prompt
                                : "<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n" +
@@ -569,11 +868,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     check(hipMemsetAsync(r.ple.history, 0, 9 * H * sizeof(float), r.gpu.stream));
     for (int i = 0; i < 40; i++) {
         auto &l = r.layers[i];
-        if (r.m.layers[i].is_full_attn) {
-            if (r.sparse)
-                l.kv.resize(tokens.size() + count - 1);
-            l.pooled.clear();
-        } else {
+        if (!r.m.layers[i].is_full_attn) {
             check(hipMemsetAsync(l.delta.conv, 0, 3 * H * sizeof(float), r.gpu.stream));
             check(hipMemsetAsync(l.delta.state, 0, 32 * 128 * 128 * sizeof(uint16_t), r.gpu.stream));
         }
@@ -583,31 +878,109 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     s.vram_experts_per_layer = r.resident;
     s.prefill_tokens = tokens.size();
     auto start = Clock::now();
-    for (int i = 0; i < s.prefill_tokens; i += Impl::B)
-        r.step(tokens.data(), i, std::min(Impl::B, s.prefill_tokens - i), false);
-    int next = r.predict(temp, (s.prefill_tokens - 1) % Impl::B, false);
+    bool speculative = r.cfg.spec_mode != SpecMode::NONE;
+    spec::SuffixAutomaton sam;
+    spec::TurboMtpController controller;
+    if (speculative)
+        sam.seed_document(tokens.data(), tokens.size());
+    if (r.mtp)
+        r.mtp->base = std::max(0, s.prefill_tokens - 64) / 4 * 4;
+    for (int i = 0; i < s.prefill_tokens; i += Impl::B) {
+        int n = std::min(Impl::B, s.prefill_tokens - i);
+        r.step(tokens.data(), i, n, false);
+        if (r.mtp && i + n > r.mtp->base)
+            r.prime_pairs(tokens.data(), i, std::min(n, s.prefill_tokens - i - 1));
+    }
+    int last = (s.prefill_tokens - 1) % Impl::B;
+    int next = r.predict(temp, last, false);
     s.prefill_ms = elapsed(start);
     s.prefill_tok_s = 1000 * s.prefill_tokens / s.prefill_ms;
-    for (int i = 0; i < count; i++) {
-        if (next == end || next == eot || next == r.tokenizer.eos_id)
-            break;
-        auto piece = r.tokenizer.decode_token(next);
+    auto stop = [&](int id) { return id == end || id == eot || id == r.tokenizer.eos_id; };
+    auto emit = [&](int id) {
+        if (stats)
+            s.generated_ids.push_back(id);
+        auto piece = r.tokenizer.decode_token(id);
         if (out)
             *out += piece;
         if (stream) {
             fwrite(piece.data(), 1, piece.size(), stdout);
             fflush(stdout);
         }
-        if (i + 1 == count)
+    };
+    int emitted = 0;
+    while (emitted < count && !stop(next)) {
+        emit(next);
+        if (++emitted == count)
             break;
-        tokens.push_back(next);
         start = Clock::now();
-        r.step(tokens.data(), tokens.size() - 1, 1, true);
-        next = r.predict(temp, 0, true);
+        int pos = tokens.size();
+        tokens.push_back(next);
+        spec::DraftBatch draft;
+        int limit = std::min(4, count - emitted - 1);
+        if (speculative && limit) {
+            controller.config.sam_first_batch = limit;
+            int32_t candidates[3]{};
+            float confidence[3]{};
+            int k = 0;
+            if (r.mtp) {
+                auto begin = Clock::now();
+                k = r.chain(last, pos - 1, next, std::min(3, limit), candidates, confidence,
+                            controller.config);
+                s.mtp_ms += elapsed(begin);
+            }
+            draft = controller.propose(tokens.data(), tokens.size(), candidates, confidence, k, &sam);
+        }
+        int n = draft.count + 1;
+        tokens.insert(tokens.end(), draft.tokens, draft.tokens + draft.count);
+        auto verify = Clock::now();
+        r.step(tokens.data(), pos, n, true);
+        auto target = r.predict_batch(n, temp);
         r.timings(s);
-        s.decode_ms += elapsed(start);
-        s.decode_tokens++;
+        int accepted = 0;
+        spec::verify_greedy(draft.tokens, draft.count, target.data(), n, nullptr, &accepted);
+        for (int j = 0; j < accepted; j++)
+            if (stop(target[j])) {
+                accepted = j;
+                break;
+            }
+        int kept = 1 + accepted;
+        if (n > kept) {
+            r.rollback(pos, kept, n);
+            check(navisalt_hip_a2_sync(r.gpu.ctx));
+        }
+        tokens.resize(pos + kept);
+        next = target[accepted];
+        s.verify_ms += elapsed(verify);
+        last = accepted;
+        if (r.mtp && accepted) {
+            auto begin = Clock::now();
+            r.prime_pairs(tokens.data(), pos, accepted);
+            s.mtp_ms += elapsed(begin);
+        }
+        if (speculative) {
+            controller.record_accept(draft, accepted);
+            for (int j = 0; j < kept; j++)
+                sam.extend(tokens[pos + j]);
+        }
+        double ms = elapsed(start);
+        s.best_tok_s = std::max(s.best_tok_s, 1000 * kept / ms);
+        s.decode_ms += ms;
+        s.decode_tokens += kept;
+        for (int j = 0; j < accepted; j++)
+            emit(target[j]);
+        emitted += accepted;
     }
+    auto &t = controller.telemetry;
+    s.spec_steps = t.total_steps;
+    s.mean_accept_len = t.tokens_per_step();
+    s.d1_proposed = t.d1_proposed;
+    s.d1_accepted = t.d1_accepted;
+    s.d2_proposed = t.d2_proposed;
+    s.d2_accepted = t.d2_accepted;
+    s.d3_proposed = t.d3_proposed;
+    s.d3_accepted = t.d3_accepted;
+    s.suf_proposed = t.suf_proposed;
+    s.suf_accepted = t.suf_accepted;
     if (s.decode_tokens)
         s.decode_tok_s = 1000 * s.decode_tokens / s.decode_ms;
     auto mem = probe_process_mem();
@@ -626,6 +999,6 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         }
     }
     if (stats)
-        *stats = s;
+        *stats = std::move(s);
 }
 } // namespace navisalt::qwen4
