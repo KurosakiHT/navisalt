@@ -387,9 +387,21 @@ void memory() {
 }
 } // namespace
 int main() try {
-    const std::string path = std::string(getenv("HOME")) +
-                             "/models/Qwen4-35B-A3B/AD-Q4_K_M/"
-                             "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache";
+    std::filesystem::path root;
+    if (const char *override_dir = std::getenv("NAVISALT_MODEL_DIR");
+        override_dir && *override_dir) {
+        root = override_dir;
+    } else if (const char *home = std::getenv("HOME"); home && *home) {
+        root = std::filesystem::path(home) / "models/Qwen4-35B-A3B";
+    }
+    const std::filesystem::path cache_path = root / "AD-Q4_K_M" /
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache";
+    std::error_code ec;
+    if (root.empty() || !std::filesystem::exists(cache_path, ec)) {
+        std::printf("SKIP: model cache not present: %s\n", cache_path.string().c_str());
+        return 77;
+    }
+    const std::string path = cache_path.string();
     Cache cache;
     std::string err;
     if (!cache.open(path, &err))

@@ -271,12 +271,127 @@ void test_batch_verification() {
     expect(batch_repro, "fixed seed reproduces batch verification");
 }
 
+void test_batch_stochastic_frequencies() {
+    // Known four-token target distribution shared by all draft rows.
+    const SamplingDistribution target{{10, 20, 30, 40}, {0.4, 0.3, 0.2, 0.1}};
+    const SamplingDistribution targets[] = {target, target, target};
+    const int32_t draft[] = {10, 20};
+    constexpr int kTrials = 60000;
+    std::mt19937_64 rng(0xB47C4ULL);
+    std::vector<int> accepted_counts(3, 0);
+    std::vector<int> first_counts(4, 0);
+    std::vector<int> reject_counts(3, 0);
+    std::vector<int> second_counts(3, 0);
+    std::vector<int> bonus_counts(4, 0);
+    for (int t = 0; t < kTrials; ++t) {
+        int32_t out[4]{};
+        int accepted = -1;
+        const int n = verify_deterministic_batch(draft, 2, targets, 3, rng, out, &accepted);
+        if (accepted < 0 || accepted > 2 || n != accepted + 1) {
+            expect(false, "frequency batch length and accepted count agree");
+            return;
+        }
+        ++accepted_counts[static_cast<std::size_t>(accepted)];
+        const auto token_index = [](int32_t tok) {
+            return static_cast<std::size_t>((tok - 10) / 10);
+        };
+        if (out[0] < 10 || out[0] > 40 || (out[0] % 10) != 0) {
+            expect(false, "frequency batch first token stays in target support");
+            return;
+        }
+        ++first_counts[token_index(out[0])];
+        if (accepted == 0) {
+            if (out[0] == 10) {
+                expect(false, "rejected first draft never emits the rejected token");
+                return;
+            }
+            ++reject_counts[token_index(out[0]) - 1];
+        } else if (accepted == 1) {
+            if (out[0] != 10 || out[1] == 20 || out[1] < 10 || out[1] > 40 ||
+                (out[1] % 10) != 0) {
+                expect(false, "second rejection keeps first draft and replaces second");
+                return;
+            }
+            const auto it = out[1] == 10 ? 0 : (out[1] == 30 ? 1 : 2);
+            ++second_counts[static_cast<std::size_t>(it)];
+        } else {
+            if (out[0] != 10 || out[1] != 20 || out[2] < 10 || out[2] > 40 ||
+                (out[2] % 10) != 0) {
+                expect(false, "all-accepted batch emits both drafts then bonus");
+                return;
+            }
+            ++bonus_counts[token_index(out[2])];
+        }
+    }
+    const auto check_prob = [&](int count, int total, double want, const char *msg) {
+        const double emp = static_cast<double>(count) / total;
+        if (std::abs(emp - want) > 0.012) {
+            std::fprintf(stderr, "  emp=%.5f want=%.5f\n", emp, want);
+        }
+        expect(std::abs(emp - want) < 0.012, msg);
+    };
+    check_prob(accepted_counts[0], kTrials, 0.60, "first draft rejected with target probability");
+    check_prob(accepted_counts[1], kTrials, 0.28, "second draft rejected with product probability");
+    check_prob(accepted_counts[2], kTrials, 0.12, "both drafts accepted with product probability");
+    const double target_probs[] = {0.4, 0.3, 0.2, 0.1};
+    for (std::size_t i = 0; i < 4; ++i)
+        check_prob(first_counts[i], kTrials, target_probs[i],
+                   "first emitted token matches known target distribution");
+    const double reject_probs[] = {0.5, 1.0 / 3.0, 1.0 / 6.0};
+    for (std::size_t i = 0; i < 3; ++i)
+        check_prob(reject_counts[i], accepted_counts[0], reject_probs[i],
+                   "first rejection replacement matches residual distribution");
+    const double second_probs[] = {4.0 / 7.0, 2.0 / 7.0, 1.0 / 7.0};
+    for (std::size_t i = 0; i < 3; ++i)
+        check_prob(second_counts[i], accepted_counts[1], second_probs[i],
+                   "second rejection replacement matches residual distribution");
+    for (std::size_t i = 0; i < 4; ++i)
+        check_prob(bonus_counts[i], accepted_counts[2], target_probs[i],
+                   "bonus token matches target distribution");
+
+    // Exact all-accepted case: point-mass drafts and bonus emit one fixed sequence.
+    const SamplingDistribution sure0{{7}, {1.0}};
+    const SamplingDistribution sure1{{8}, {1.0}};
+    const SamplingDistribution sure_bonus{{9}, {1.0}};
+    const SamplingDistribution sure_targets[] = {sure0, sure1, sure_bonus};
+    const int32_t sure_draft[] = {7, 8};
+    std::mt19937_64 sure_rng(202601);
+    for (int t = 0; t < 1000; ++t) {
+        int32_t out[4]{};
+        int accepted = -1;
+        const int n = verify_deterministic_batch(sure_draft, 2, sure_targets, 3, sure_rng, out,
+                                                  &accepted);
+        if (n != 3 || accepted != 2 || out[0] != 7 || out[1] != 8 || out[2] != 9) {
+            expect(false, "exact all-accepted batch emits drafts and fixed bonus");
+            break;
+        }
+    }
+
+    // Exact all-rejected case: missing drafts force fixed point-mass replacements.
+    const SamplingDistribution reject0{{10}, {1.0}};
+    const SamplingDistribution reject1{{20}, {1.0}};
+    const SamplingDistribution reject_targets[] = {reject0, reject1};
+    const int32_t bad_draft[] = {99, 98};
+    std::mt19937_64 reject_rng(202602);
+    for (int t = 0; t < 1000; ++t) {
+        int32_t out[4]{};
+        int accepted = -1;
+        const int n = verify_deterministic_batch(bad_draft, 2, reject_targets, 2, reject_rng, out,
+                                                  &accepted);
+        if (n != 1 || accepted != 0 || out[0] != 10) {
+            expect(false, "exact all-rejected batch emits fixed first replacement");
+            break;
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_distribution_builder();
     test_rejection_distribution();
     test_batch_verification();
+    test_batch_stochastic_frequencies();
     if (g_failures > 0) {
         std::fprintf(stderr, "%d sampling verification test failure(s)\n", g_failures);
         return 1;

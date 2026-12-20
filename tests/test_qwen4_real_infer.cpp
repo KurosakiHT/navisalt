@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <vector>
 using namespace navisalt::qwen4;
@@ -357,9 +358,30 @@ int main() try {
     test_sparse_qsa();
     test_sparse_qsa_rules();
     RealRunConfig cfg;
-    if (!std::getenv("HOME"))
-        throw std::runtime_error("HOME is unset");
-    cfg.model_dir = std::string(std::getenv("HOME")) + "/models/Qwen4-35B-A3B";
+    std::filesystem::path model_dir;
+    if (const char *override_dir = std::getenv("NAVISALT_MODEL_DIR");
+        override_dir && *override_dir) {
+        model_dir = override_dir;
+    } else if (const char *home = std::getenv("HOME"); home && *home) {
+        model_dir = std::filesystem::path(home) / "models/Qwen4-35B-A3B";
+    }
+    if (model_dir.empty() || !std::filesystem::exists(model_dir)) {
+        std::printf("SKIP: model directory not present: %s\n", model_dir.string().c_str());
+        return 77;
+    }
+    const std::filesystem::path gguf_path = model_dir / "AD-Q4_K_M" /
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf";
+    const std::filesystem::path cache_path = model_dir / "AD-Q4_K_M" /
+        "Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache";
+    const std::filesystem::path engram_path = model_dir / "engram" /
+        "Qwen4-35B-A3B-engram-Q8_0.gguf_file";
+    std::error_code ec;
+    if (!std::filesystem::exists(gguf_path, ec) || !std::filesystem::exists(cache_path, ec) ||
+        !std::filesystem::exists(engram_path, ec)) {
+        std::printf("SKIP: model files not present under: %s\n", model_dir.string().c_str());
+        return 77;
+    }
+    cfg.model_dir = model_dir.string();
     cfg.no_think = true;
     const std::string question = "What is the capital of France? Answer in one short sentence.";
     std::vector<int32_t> expected;
