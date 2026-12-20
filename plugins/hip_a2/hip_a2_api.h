@@ -37,6 +37,50 @@ int navisalt_hip_a2_q8_0_gemv_async(NavisaltHipA2Ctx *ctx, const void *d_mat, co
 int navisalt_hip_a2_hc_async(NavisaltHipA2Ctx *ctx, const float *d_normalized, const void *d_down,
                              const void *d_up, const void *d_inject_q8, float *d_mixed, float *d_inject,
                              uint64_t seed_down, uint64_t seed_up);
+
+// Qwen4 trained-weight path. Contiguous token-major arrays, 1..16 tokens.
+// All pointers refer to device memory (including mapped overflow storage).
+enum { NAVISALT_A2_BATCH = 16 };
+typedef struct {
+    const float *weight;
+    const uint8_t *down, *up;
+} A2Mixer;
+typedef struct {
+    const uint8_t *ba;
+    const float *filter, *bias, *a, *norm;
+    float *conv;
+    uint16_t *state;
+} A2Delta;
+typedef struct {
+    const uint8_t *router, *shared, *hot, *cold;
+    const float *gate, *inv, *shared_dn, *expert_dn;
+    const int *rank;
+    int resident, fmt;
+    size_t stride;
+} A2Experts;
+typedef struct {
+    int8_t k[512], v[512];
+    float ks[2], vs[2];
+} A2KV;
+typedef struct {
+    const uint8_t *key, *value;
+    const float *kn, *qn, *cn, *filter;
+    float *history;
+} A2Ple;
+void *navisalt_a2_stream(NavisaltHipA2Ctx *);
+int navisalt_a2_mix(NavisaltHipA2Ctx *, A2Mixer, const float *res, float *mixed, float *inj, float eps,
+                    int n);
+int navisalt_a2_dense(NavisaltHipA2Ctx *, const uint8_t *, const float *x, float *y, int rows, int cols,
+                      const float *inv, uint64_t seed, int n);
+int navisalt_a2_combine(NavisaltHipA2Ctx *, float *res, const float *x, const float *inj, int n);
+int navisalt_a2_delta(NavisaltHipA2Ctx *, A2Delta, const float *mixed, float *p, float *out, float eps,
+                      int n);
+int navisalt_a2_moe(NavisaltHipA2Ctx *, A2Experts, const float *mixed, float *res, const float *inj,
+                    uint64_t seed, int n);
+int navisalt_a2_attention(NavisaltHipA2Ctx *, A2KV *, const float *qn, const float *kn, float *p, float *out,
+                          float eps, float theta, int pos, int n);
+int navisalt_a2_ple(NavisaltHipA2Ctx *, A2Ple, const float *emb, float *res, float eps, int pos, int n);
+int navisalt_a2_argmax(NavisaltHipA2Ctx *, const float *scores, int *token);
 #ifdef __cplusplus
 }
 #endif

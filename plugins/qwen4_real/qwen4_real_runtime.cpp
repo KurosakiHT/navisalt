@@ -11,7 +11,8 @@
 #include <filesystem>
 #include <hip/hip_runtime_api.h>
 #include <immintrin.h>
-#include <numeric>
+#include <algorithm>
+#include <array>
 #include <random>
 
 extern "C" const NavisaltPluginDesc *navisalt_plugin_register();
@@ -30,9 +31,12 @@ void check(int status) {
         throw std::runtime_error("HIP error " + std::to_string(status));
 }
 constexpr int D = 2048, H = 4 * D, V = 248320;
-constexpr size_t bytes(int r, int c) { return a2::a2_matrix_bytes(r, c, a2::kA28lTileBytes); }
-float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
-float silu(float x) { return x * sigmoid(x); }
+constexpr size_t bytes(int r, int c) {
+    return a2::a2_matrix_bytes(r, c, a2::kA28lTileBytes);
+}
+float sigmoid(float x) {
+    return 1.f / (1.f + std::exp(-x));
+}
 const float *fp(const TensorRef &t) {
     require(t.ggml_type == 0 && t.valid(), "Expected F32 " + t.name);
     return reinterpret_cast<const float *>(t.ptr);
@@ -48,13 +52,6 @@ void norm(const float *x, const float *w, float *y, int n, float eps) {
     float scale = 1.0 / std::sqrt(double(dot(x, x, n)) / n + eps);
     for (int i = 0; i < n; i++)
         y[i] = x[i] * scale * w[i];
-}
-void combine(float *r, const float *y, const float *inj) {
-    for (int c = 0; c < 4; c++) {
-        float g = 2 * sigmoid(inj[c]);
-        for (int i = 0; i < D; i++)
-            r[c * D + i] += g * y[i];
-    }
 }
 size_t free_vram() {
     size_t avail, total;
@@ -73,10 +70,20 @@ struct Gpu {
     NavisaltHipFusedCtx *fused = nullptr;
     std::vector<void *> device, pinned;
     float *x, *y;
+    hipStream_t stream{};
+    // Start, attention and MoE per layer, one PLE, final LM head.
+    std::array<hipEvent_t, 1 + 2 * 40 + 1 + 1> events{};
+    float *upload(const TensorRef &t, size_t n) {
+        require(t.byte_size == n * sizeof(float), "Wrong size " + t.name);
+        return alloc(n, fp(t));
+    }
     // Pack small matrices together to avoid per-allocation VRAM rounding.
     uint8_t *cursor = nullptr;
     size_t remaining = 0;
     ~Gpu() {
+        for (auto e : events)
+            if (e)
+                (void)hipEventDestroy(e);
         if (fused)
             navisalt_hip_fused_destroy(fused);
         if (ctx)
@@ -112,39 +119,16 @@ struct Gpu {
         require(t.ggml_type == 8 && t.byte_size == size_t(rows) * cols / 32 * 34, "Expected Q8_0 " + t.name);
         return alloc(t.byte_size, t.ptr);
     }
-    void put(const float *in, int n) { check(navisalt_hip_a2_h2d(ctx, x, in, n * sizeof(float))); }
-    void get(float *out, int n) { check(navisalt_hip_a2_d2h(ctx, out, y, n * sizeof(float))); }
-    void gemv(const uint8_t *w, const float *in, float *out, int rows, int cols) {
-        put(in, cols);
-        check(navisalt_hip_a2_q8_0_gemv_async(ctx, w, x, y, rows, cols));
-        get(out, rows);
-    }
-    void dense(const uint8_t *w, const float *in, float *out, int rows, int cols, const float *scale,
-               uint64_t seed) {
-        float a[4096];
-        for (int i = 0; i < cols; i++)
-            a[i] = in[i] * scale[i];
-        put(a, cols);
-        check(navisalt_hip_a2_8l_gemv_async(ctx, w, x, y, rows, cols, seed, 1));
-        get(out, rows);
-    }
-};
-struct HC {
-    const float *weight;
-    uint8_t *down, *up;
-};
-struct KV {
-    int8_t k[512], v[512];
-    float ks[2], vs[2];
 };
 struct Layer {
-    SmoothScalesOut scales, *gpu_scales;
-    HC attn, ffn;
-    uint8_t *in, *out, *shared, *router, *ba = nullptr, *experts = nullptr, *overflow = nullptr;
-    int rank[256];
-    std::vector<float> conv;
-    std::vector<uint16_t> state;
-    std::vector<KV> kv;
+    SmoothScalesOut *gpu_scales;
+    A2Mixer attn, ffn;
+    A2Delta delta{};
+    A2Experts moe{};
+    uint8_t *in, *out;
+    A2KV *cache = nullptr;
+    float *qn = nullptr, *kn = nullptr;
+    std::vector<A2KV> kv;
     float raw_keys[4][128];
     std::vector<std::array<uint16_t, 128>> pooled;
 };
@@ -155,12 +139,16 @@ struct Qwen4RealRuntime::Impl {
     BpeTokenizer tokenizer;
     Gpu gpu;
     Layer layers[40];
-    HC head;
-    uint8_t *lm, *key, *value;
+    A2Mixer head;
+    A2Ple ple{};
+    uint8_t *lm;
     uint32_t *sign = nullptr, *candidates = nullptr;
     int32_t *ids;
-    float *weights;
-    float residual[H], mixed[D], ple_filter[4 * H], ple_history[9 * H];
+    static constexpr int B = NAVISALT_A2_BATCH;
+    float *residual, *inj, *projections, *context, *emb;
+    float mixed[D]; // CPU sparse indexer for long contexts
+    std::vector<float> staging = std::vector<float>(B * H);
+    bool sparse = false;
     int resident = 0;
     const NavisaltQuantVTable *quant =
         static_cast<const NavisaltQuantVTable *>(navisalt_plugin_register()->vtable);
@@ -175,13 +163,25 @@ struct Qwen4RealRuntime::Impl {
                     m.ple_config.ngram_size == 3 && m.ple_config.conv_kernel == 4 &&
                     m.ple_config.n_heads == 16 && m.engram_head_dim == 128 && m.engram.direct_io(),
                 "Unsupported model or Engram configuration");
+        require(std::count_if(m.layers.begin(), m.layers.end(), [](const auto &t) { return t.is_ple; }) ==
+                        1 &&
+                    m.layers[1].is_ple,
+                "Expected one PLE at layer one");
         check(navisalt_hip_a2_create(&gpu.ctx));
-        gpu.x = gpu.alloc<float>(H);
+        gpu.stream = static_cast<hipStream_t>(navisalt_a2_stream(gpu.ctx));
+        for (auto &e : gpu.events)
+            check(hipEventCreate(&e));
+        gpu.x = gpu.alloc<float>(B * D);
         gpu.y = gpu.alloc<float>(V);
-        ids = gpu.alloc<int32_t>(9);
-        weights = gpu.alloc<float>(9);
+        residual = gpu.alloc<float>(B * H);
+        inj = gpu.alloc<float>(B * 4);
+        projections = gpu.alloc<float>(B * 12288);
+        context = gpu.alloc<float>(B * 4096);
+        emb = gpu.alloc<float>(B * D);
+        ids = gpu.alloc<int32_t>(1);
         lm = gpu.q8(m.output, V, D);
-        head = {fp(m.output_hc_norm), gpu.q8(m.output_hc_down, 256, H), gpu.q8(m.output_hc_up, H, 256)};
+        head = {gpu.upload(m.output_hc_norm, H), gpu.q8(m.output_hc_down, 256, H),
+                gpu.q8(m.output_hc_up, H, 256)};
         if (cfg.use_sieve_lm_head) {
             check(navisalt_hip_fused_create(&gpu.fused, 1));
             sign = gpu.alloc<uint32_t>(V * D / 32);
@@ -193,26 +193,46 @@ struct Qwen4RealRuntime::Impl {
         for (int i = 0; i < 40; i++) {
             auto &l = layers[i];
             auto &t = m.layers[i];
-            require(m.read_smooth_scales(i, &l.scales), "Missing smooth scales");
-            l.gpu_scales = gpu.alloc(1, &l.scales);
-            l.attn = {fp(t.hc_attn_norm), gpu.q8(t.hc_attn_down_inj, 260, H), gpu.q8(t.hc_attn_up, H, 256)};
-            l.ffn = {fp(t.hc_ffn_norm), gpu.q8(t.hc_ffn_down_inj, 260, H), gpu.q8(t.hc_ffn_up, H, 256)};
+            SmoothScalesOut scales;
+            require(m.read_smooth_scales(i, &scales), "Missing smooth scales");
+            l.gpu_scales = gpu.alloc(1, &scales);
+            l.attn = {gpu.upload(t.hc_attn_norm, H), gpu.q8(t.hc_attn_down_inj, 260, H),
+                      gpu.q8(t.hc_attn_up, H, 256)};
+            l.ffn = {gpu.upload(t.hc_ffn_norm, H), gpu.q8(t.hc_ffn_down_inj, 260, H),
+                     gpu.q8(t.hc_ffn_up, H, 256)};
             if (t.is_ple) {
-                key = gpu.q8(t.ple_key, H, D);
-                value = gpu.q8(t.ple_value, D, D);
+                float ple_filter[4 * H];
+                ple.key = gpu.q8(t.ple_key, H, D);
+                ple.value = gpu.q8(t.ple_value, D, D);
                 require(t.ple_conv1d.ggml_type == 30 &&
                             !quant->dequant_row_f32(NAVISALT_DTYPE_BF16, t.ple_conv1d.ptr, ple_filter, 4 * H),
                         "Bad PLE filter");
+                ple.filter = gpu.alloc(4 * H, ple_filter);
+                ple.history = gpu.alloc<float>(9 * H);
+                ple.kn = gpu.upload(t.ple_norm_key, H);
+                ple.qn = gpu.upload(t.ple_norm_query, H);
+                ple.cn = gpu.upload(t.ple_norm_conv, H);
             }
-            if (!t.is_full_attn)
-                l.ba = gpu.q8(t.ssm_ba, 64, D);
+            if (!t.is_full_attn) {
+                l.delta = {gpu.q8(t.ssm_ba, 64, D),
+                           gpu.upload(t.ssm_conv1d, 4 * H),
+                           gpu.upload(t.ssm_dt_bias, 32),
+                           gpu.upload(t.ssm_a, 32),
+                           gpu.upload(t.ssm_norm, 128),
+                           gpu.alloc<float>(3 * H),
+                           gpu.alloc<uint16_t>(32 * 128 * 128)};
+            } else {
+                l.cache = gpu.alloc<A2KV>(std::min(cfg.max_seq, 2048));
+                l.qn = gpu.upload(t.attn_q_norm, 256);
+                l.kn = gpu.upload(t.attn_k_norm, 256);
+            }
             int rows = t.is_full_attn ? 9216 : 12288;
             size_t size = bytes(rows, D) + bytes(D, 4096) + a2::kExpertA28lBytes;
             require(size <= m.cache.file_size() && t.dense_cache_off <= m.cache.file_size() - size,
                     "Truncated dense cache");
             l.in = gpu.alloc(size, m.cache.dense_layer_ptr(i));
             l.out = l.in + bytes(rows, D);
-            l.shared = l.out + bytes(D, 4096);
+            l.moe.shared = l.out + bytes(D, 4096);
             // Match the reference's blockwise F32 router conversion.
             std::vector<uint8_t> packed(256 * D / 32 * 34);
             const float *r = fp(t.router);
@@ -226,15 +246,23 @@ struct Qwen4RealRuntime::Impl {
                 for (int j = 0; j < 32; j++)
                     packed[b * 34 + 2 + j] = uint8_t(std::lrintf(r[j] * inv));
             }
-            l.router = gpu.alloc(packed.size(), packed.data());
+            l.moe.router = gpu.alloc(packed.size(), packed.data());
             auto order = m.cache.hot_order(i);
             require(order && t.exp_bytes == (t.exp_fmt ? a2::kExpertA28lBytes : a2::kExpertH25Bytes),
                     "Bad expert cache");
-            std::fill_n(l.rank, 256, -1);
+            int rank[256];
+            std::fill_n(rank, 256, -1);
             for (int j = 0; j < 256; j++) {
-                require(order[j] < 256 && l.rank[order[j]] == -1, "Invalid expert order");
-                l.rank[order[j]] = j;
+                require(order[j] < 256 && rank[order[j]] == -1, "Invalid expert order");
+                rank[order[j]] = j;
             }
+            l.moe.rank = gpu.alloc(256, rank);
+            l.moe.gate = gpu.upload(t.shexp_gate_w, D);
+            l.moe.inv = l.gpu_scales->inv_s_moe;
+            l.moe.shared_dn = l.gpu_scales->inv_s_shexp_dn;
+            l.moe.expert_dn = l.gpu_scales->inv_s_exp_dn;
+            l.moe.fmt = t.exp_fmt;
+            l.moe.stride = t.exp_bytes;
             stride += t.exp_bytes;
         }
         size_t available = free_vram(), reserve = size_t(cfg.vram_reserve_mib) << 20;
@@ -264,115 +292,27 @@ struct Qwen4RealRuntime::Impl {
             auto &l = layers[i];
             auto &t = m.layers[i];
             size_t n = t.exp_bytes * resident, rest = t.exp_bytes * (256 - resident);
+            l.moe.resident = resident;
             buf.resize(n);
             auto read = [&](void *dst, size_t len, size_t off) {
                 require(pread(fd, dst, len, t.exp_layer_off + off) == ssize_t(len), "Expert read failed");
             };
             if (n) {
                 read(buf.data(), n, 0);
-                l.experts = gpu.alloc(n, buf.data());
+                l.moe.hot = gpu.alloc(n, buf.data());
             }
             if (rest) {
+                // Let the GPU fetch selected cold tiles over PCIe without a
+                // host routing barrier. No experts run on CPU in this path.
                 void *p = nullptr;
-                check(hipHostMalloc(&p, rest, hipHostMallocDefault));
+                check(hipHostMalloc(&p, rest, hipHostMallocMapped));
                 gpu.pinned.push_back(p);
-                l.overflow = static_cast<uint8_t *>(p);
+                void *mapped = nullptr;
+                check(hipHostGetDevicePointer(&mapped, p, 0));
+                l.moe.cold = static_cast<uint8_t *>(mapped);
                 read(p, rest, n);
             }
             posix_fadvise(fd, t.exp_layer_off, n + rest, POSIX_FADV_DONTNEED);
-        }
-    }
-    void mix(const HC &hc, float *inj) {
-        float xn[H], lo[260], gate[H];
-        for (int c = 0; c < H; c += D)
-            norm(residual + c, hc.weight + c, xn + c, D, m.rms_eps);
-        gpu.gemv(hc.down, xn, lo, inj ? 260 : 256, H);
-        if (inj)
-            for (int c = 0; c < 4; c++)
-                inj[c] = lo[256 + c] * .25f;
-        for (int i = 0; i < 256; i++)
-            lo[i] = silu(lo[i] * .25f);
-        gpu.gemv(hc.up, lo, gate, H, 256);
-        std::fill_n(mixed, D, 0.f);
-        for (int j = 0; j < H; j++)
-            mixed[j % D] += .25f * xn[j] * sigmoid(gate[j]);
-    }
-    void ple(const LayerWeightManifest &t, const int32_t *history, int pos) {
-        int32_t rows[16];
-        ple_hash_rows(m.ple_config, history, pos, rows);
-        float emb[D], k[H], v[D], q[D], gated[D], z[D];
-        require(m.engram.gather_rows_f32(rows, 16, emb), "Engram gather failed");
-        gpu.gemv(key, emb, k, H, D);
-        gpu.gemv(value, emb, v, D, D);
-        for (int c = 0; c < H; c += D) {
-            norm(k + c, fp(t.ple_norm_key) + c, k + c, D, m.rms_eps);
-            norm(residual + c, fp(t.ple_norm_query) + c, q, D, m.rms_eps);
-            double sum = 0;
-            for (int j = 0; j < D; j++)
-                sum += double(k[c + j]) * q[j];
-            float s = float(sum) / std::sqrt(float(D));
-            float g = sigmoid(s == 0 ? 0 : std::copysign(std::sqrt(std::max(std::abs(s), 1e-6f)), s));
-            for (int j = 0; j < D; j++)
-                gated[j] = g * v[j];
-            norm(gated, fp(t.ple_norm_conv) + c, z, D, m.rms_eps);
-            // Kernel 4, dilation 3. The current ring slot holds t-9.
-            for (int j = 0; j < D; j++) {
-                int ch = c + j;
-                auto w = ple_filter + 4 * ch;
-                float a = z[j] * w[3];
-                for (int tap = 0; tap < 3; tap++)
-                    a += ple_history[((pos + 3 * tap) % 9) * H + ch] * w[tap];
-                ple_history[(pos % 9) * H + ch] = z[j];
-                residual[ch] += gated[j] + silu(a);
-            }
-        }
-    }
-    void delta(Layer &l, const LayerWeightManifest &t, float *p, float *out) {
-        float ba[64];
-        gpu.gemv(l.ba, mixed, ba, 64, D);
-        auto w = fp(t.ssm_conv1d);
-        for (int i = 0; i < H; i++) {
-            float *s = l.conv.data() + 3 * i;
-            float a = s[0] * w[i * 4] + s[1] * w[i * 4 + 1] + s[2] * w[i * 4 + 2] + p[i] * w[i * 4 + 3];
-            s[0] = s[1];
-            s[1] = s[2];
-            s[2] = p[i];
-            p[i] = silu(a);
-        }
-        for (int i = 0; i < 4096; i += 128) {
-            double sum = m.rms_eps;
-            for (int j = 0; j < 128; j++)
-                sum += p[i + j] * p[i + j];
-            float scale = (i < D ? 1.f / std::sqrt(128.f) : 1.f) / float(std::sqrt(sum));
-            for (int j = 0; j < 128; j++)
-                p[i + j] *= scale;
-        }
-        const float *bias = fp(t.ssm_dt_bias), *a = fp(t.ssm_a), *weight = fp(t.ssm_norm);
-#pragma omp parallel for num_threads(cfg.threads)
-        for (int h = 0; h < 32; h++) {
-            auto q = p + (h % 16) * 128, k = q + D, v = p + 4096 + h * 128, z = p + 8192 + h * 128;
-            float beta = sigmoid(ba[h]), alpha = ba[h + 32] + bias[h];
-            float decay = std::exp(a[h] * (alpha > 20 ? alpha : std::log1p(std::exp(alpha))));
-            auto y = out + h * 128;
-            for (int r = 0; r < 128; r++) {
-                auto row = l.state.data() + (h * 128 + r) * 128;
-                alignas(32) float tmp[128];
-                for (int i = 0; i < 128; i += 8) {
-                    auto old = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(row + i)));
-                    _mm256_store_ps(tmp + i, _mm256_mul_ps(old, _mm256_set1_ps(decay)));
-                }
-                float update = beta * (v[r] - dot(tmp, k, 128));
-                for (int i = 0; i < 128; i += 8) {
-                    auto next = _mm256_fmadd_ps(_mm256_set1_ps(update), _mm256_loadu_ps(k + i),
-                                                _mm256_load_ps(tmp + i));
-                    _mm_storeu_si128(reinterpret_cast<__m128i *>(row + i), _mm256_cvtps_ph(next, 0));
-                    _mm256_store_ps(tmp + i, next);
-                }
-                y[r] = dot(tmp, q, 128);
-            }
-            norm(y, weight, y, 128, m.rms_eps);
-            for (int i = 0; i < 128; i++)
-                y[i] *= sigmoid(z[i]);
         }
     }
     void rope(float *x, int pos) {
@@ -495,100 +435,108 @@ struct Qwen4RealRuntime::Impl {
                 y[d] *= sigmoid(q[256 + d]);
         }
     }
-    int moe(Layer &l, const LayerWeightManifest &t, float *out) {
-        float logits[256];
-        gpu.gemv(l.router, mixed, logits, 256, D);
-        float peak = *std::max_element(logits, logits + 256), mass = 0;
-        std::pair<float, int> route[256];
-        for (auto &x : logits)
-            mass += x = std::exp(x - peak);
-        for (int j = 0; j < 256; j++)
-            route[j] = {logits[j] / mass, j};
-        std::partial_sort(route, route + 8, route + 256, [](auto a, auto b) { return a.first > b.first; });
-        mass = 0;
-        for (int j = 0; j < 8; j++)
-            mass += route[j].first;
-        int32_t slots[9]{};
-        float prob[9]{};
-        int hot = 0, cold = 0;
-        for (int j = 0; j < 8; j++) {
-            int rank = l.rank[route[j].second];
-            int index = rank < resident ? hot++ : 7 - cold++;
-            slots[index] = rank;
-            prob[index] = route[j].first / mass;
+    void step(const int32_t *history, int pos, int n, bool profile) {
+        auto input = staging.data();
+        for (int b = 0; b < n; b++) {
+            auto row = m.token_embd.ptr + size_t(history[pos + b]) * (D / 32 * 34);
+            float *x = input + b * H;
+            require(!quant->dequant_row_f32(NAVISALT_DTYPE_Q8_0, row, x, D), "Bad embedding");
+            for (int j = D; j < H; j += D)
+                std::copy_n(x, D, x + j);
         }
-        prob[8] = sigmoid(dot(fp(t.shexp_gate_w), mixed, D));
-        // Router GEMV leaves mixed on device. Slot 8 dispatches the shared A2-8L expert.
-        check(navisalt_hip_a2_h2d(gpu.ctx, ids, slots, sizeof slots));
-        check(navisalt_hip_a2_h2d(gpu.ctx, weights, prob, sizeof prob));
-        auto s = l.gpu_scales;
-        auto seed = a2::layer_seed(t.layer, 2);
-        check(navisalt_hip_a2_moe_topk_async(gpu.ctx, gpu.x, s->inv_s_moe, s->inv_s_shexp_dn, l.shared,
-                                             a2::kExpertA28lBytes, 1, ids + 8, weights + 8, gpu.y, 1, seed,
-                                             seed, seed + 1));
-        if (hot)
-            check(navisalt_hip_a2_moe_topk_async(gpu.ctx, gpu.x, s->inv_s_moe, s->inv_s_exp_dn, l.experts,
-                                                 t.exp_bytes, t.exp_fmt, ids, weights, gpu.y + D, hot, seed,
-                                                 seed, seed + 2));
-        float cpu[8][D], result[2 * D];
-#pragma omp parallel for if (cold > 1) num_threads(std::max(1, std::min(cfg.threads, cold)))
-        for (int j = hot; j < 8; j++)
-            a2::moe_expert_swiglu_a2(l.overflow + (slots[j] - resident) * t.exp_bytes, t.exp_fmt, mixed,
-                                     l.scales.inv_s_moe, l.scales.inv_s_exp_dn, cpu[j], seed, seed, seed + 2);
-        gpu.get(result, hot ? 2 * D : D);
-        for (int i = 0; i < D; i++)
-            out[i] = result[i] + (hot ? result[D + i] : 0);
-        for (int j = hot; j < 8; j++)
-            for (int i = 0; i < D; i++)
-                out[i] += prob[j] * cpu[j][i];
-        return cold;
-    }
-    void step(const int32_t *history, int pos, RealRunStats &stats) {
-        auto row = m.token_embd.ptr + size_t(history[pos]) * (D / 32 * 34);
-        require(!quant->dequant_row_f32(NAVISALT_DTYPE_Q8_0, row, residual, D), "Bad embedding");
-        for (int j = D; j < H; j += D)
-            std::copy_n(residual, D, residual + j);
-        float projections[12288], context[4096], out[D], inj[4];
+        auto c = gpu.ctx;
+        check(navisalt_hip_a2_h2d(c, residual, input, n * H * sizeof(float)));
+        int event = 0;
+        auto mark = [&] {
+            if (profile)
+                check(hipEventRecord(gpu.events[event++], gpu.stream));
+        };
+        mark();
         for (int i = 0; i < 40; i++) {
             auto &l = layers[i];
             auto &t = m.layers[i];
             if (t.is_ple) {
-                auto start = Clock::now();
-                ple(t, history, pos);
-                stats.ple_ms += elapsed(start);
+                // Gather while layer zero is in flight.
+                for (int b = 0; b < n; b++) {
+                    int32_t rows[16];
+                    ple_hash_rows(m.ple_config, history, pos + b, rows);
+                    require(m.engram.gather_rows_f32(rows, 16, input + b * D), "Engram gather failed");
+                }
+                check(navisalt_hip_a2_h2d(c, emb, input, n * D * sizeof(float)));
+                check(navisalt_a2_ple(c, ple, emb, residual, m.rms_eps, pos, n));
+                mark();
             }
-            auto start = Clock::now();
-            mix(l.attn, inj);
-            gpu.dense(l.in, mixed, projections, t.is_full_attn ? 9216 : 12288, D, l.scales.inv_s_attn,
-                      a2::layer_seed(i, 0));
-            if (t.is_full_attn)
-                qsa(l, t, projections, context, pos);
-            else
-                delta(l, t, projections, context);
-            gpu.dense(l.out, context, out, D, 4096, l.scales.inv_s_out, a2::layer_seed(i, 1));
-            combine(residual, out, inj);
-            (t.is_full_attn ? stats.qsa_ms : stats.hc_dn_ms) += elapsed(start);
-            start = Clock::now();
-            mix(l.ffn, inj);
-            stats.cpu_overflow_hits += moe(l, t, out);
-            combine(residual, out, inj);
-            stats.moe_ms += elapsed(start);
+            check(navisalt_a2_mix(c, l.attn, residual, gpu.x, inj, m.rms_eps, n));
+            check(navisalt_a2_dense(c, l.in, gpu.x, projections, t.is_full_attn ? 9216 : 12288, D,
+                                    l.gpu_scales->inv_s_attn, a2::layer_seed(i, 0), n));
+            if (!t.is_full_attn)
+                check(navisalt_a2_delta(c, l.delta, gpu.x, projections, context, m.rms_eps, n));
+            else if (!sparse)
+                check(navisalt_a2_attention(c, l.cache, l.qn, l.kn, projections, context, m.rms_eps,
+                                            m.rope_theta, pos, n));
+            else {
+                float p[9216], out[4096];
+                for (int b = 0; b < n; b++) {
+                    check(navisalt_hip_a2_d2h(c, mixed, gpu.x + b * D, sizeof mixed));
+                    check(navisalt_hip_a2_d2h(c, p, projections + b * 9216, sizeof p));
+                    qsa(l, t, p, out, pos + b);
+                    check(navisalt_hip_a2_h2d(c, context + b * 4096, out, sizeof out));
+                }
+            }
+            check(navisalt_a2_dense(c, l.out, context, gpu.y, D, 4096, l.gpu_scales->inv_s_out,
+                                    a2::layer_seed(i, 1), n));
+            check(navisalt_a2_combine(c, residual, gpu.y, inj, n));
+            mark();
+            check(navisalt_a2_mix(c, l.ffn, residual, gpu.x, inj, m.rms_eps, n));
+            check(navisalt_a2_moe(c, l.moe, gpu.x, residual, inj, a2::layer_seed(i, 2), n));
+            mark();
         }
+    }
+    void timings(RealRunStats &stats) {
+        int index = 0;
+        auto interval = [&] {
+            float ms;
+            check(hipEventElapsedTime(&ms, gpu.events[index], gpu.events[index + 1]));
+            index++;
+            return ms;
+        };
+        for (auto &t : m.layers) {
+            if (t.is_ple)
+                stats.ple_ms += interval();
+            (t.is_full_attn ? stats.qsa_ms : stats.hc_dn_ms) += interval();
+            stats.moe_ms += interval();
+        }
+        stats.lm_head_ms += interval();
     }
     std::vector<float> scores;
     std::mt19937 rng{std::random_device{}()};
-    int predict(float temp) {
+    int predict(float temp, int last, bool profile) {
         // output_hc_norm is part of the final mixer, not a second output RMSNorm.
-        mix(head, nullptr);
+        check(navisalt_a2_mix(gpu.ctx, head, residual + last * H, gpu.x, nullptr, m.rms_eps, 1));
         uint32_t selected[1024];
         if (sign) {
-            gpu.put(mixed, D);
+            check(navisalt_hip_a2_sync(gpu.ctx));
             check(navisalt_lm_head_sieve_q8_0_async(gpu.fused, gpu.x, sign, lm, candidates, gpu.y, ids,
                                                     gpu.y + 1024, V, D, 1024));
             check(navisalt_hip_memcpy_d2h(gpu.fused, selected, candidates, sizeof selected));
             check(navisalt_hip_memcpy_d2h(gpu.fused, scores.data(), gpu.y, 1024 * sizeof(float)));
-        } else
-            gpu.gemv(lm, mixed, scores.data(), V, D);
+            if (profile)
+                check(hipEventRecord(gpu.events.back(), gpu.stream));
+            check(navisalt_hip_a2_sync(gpu.ctx));
+        } else {
+            check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, gpu.x, gpu.y, V, D));
+            if (!temp)
+                check(navisalt_a2_argmax(gpu.ctx, gpu.y, ids));
+            if (profile)
+                check(hipEventRecord(gpu.events.back(), gpu.stream));
+            if (!temp) {
+                int id;
+                check(navisalt_hip_a2_d2h(gpu.ctx, &id, ids, sizeof id));
+                require(id >= 0 && id < V, "Invalid best token");
+                return id;
+            }
+            check(navisalt_hip_a2_d2h(gpu.ctx, scores.data(), gpu.y, V * sizeof(float)));
+        }
         auto best = std::max_element(scores.begin(), scores.end());
         float peak = *best;
         require(std::isfinite(peak), "Nonfinite logits");
@@ -601,7 +549,8 @@ struct Qwen4RealRuntime::Impl {
         return sign ? int(selected[id]) : id;
     }
 };
-Qwen4RealRuntime::Qwen4RealRuntime(const RealRunConfig &cfg) : impl(std::make_unique<Impl>(cfg)) {}
+Qwen4RealRuntime::Qwen4RealRuntime(const RealRunConfig &cfg) : impl(std::make_unique<Impl>(cfg)) {
+}
 Qwen4RealRuntime::~Qwen4RealRuntime() = default;
 void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp, bool raw, std::string *out,
                                 RealRunStats *stats, bool stream) {
@@ -616,25 +565,27 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     if (out)
         out->clear();
     int end = r.tokenizer.token_to_id.at("<|im_end|>"), eot = r.tokenizer.token_to_id.at("<|endoftext|>");
-    std::fill_n(r.ple_history, 9 * H, 0.f);
+    r.sparse = tokens.size() + count - 1 > 2048;
+    check(hipMemsetAsync(r.ple.history, 0, 9 * H * sizeof(float), r.gpu.stream));
     for (int i = 0; i < 40; i++) {
         auto &l = r.layers[i];
         if (r.m.layers[i].is_full_attn) {
-            l.kv.resize(tokens.size() + count - 1);
+            if (r.sparse)
+                l.kv.resize(tokens.size() + count - 1);
             l.pooled.clear();
         } else {
-            l.conv.assign(3 * H, 0);
-            l.state.assign(32 * 128 * 128, 0);
+            check(hipMemsetAsync(l.delta.conv, 0, 3 * H * sizeof(float), r.gpu.stream));
+            check(hipMemsetAsync(l.delta.state, 0, 32 * 128 * 128 * sizeof(uint16_t), r.gpu.stream));
         }
     }
-    r.scores.resize(r.sign ? 1024 : V);
-    RealRunStats s, pre;
+    r.scores.resize(r.sign ? 1024 : (temp > 0 ? V : 0));
+    RealRunStats s;
     s.vram_experts_per_layer = r.resident;
     s.prefill_tokens = tokens.size();
     auto start = Clock::now();
-    for (int i = 0; i < s.prefill_tokens; i++)
-        r.step(tokens.data(), i, pre);
-    int next = r.predict(temp);
+    for (int i = 0; i < s.prefill_tokens; i += Impl::B)
+        r.step(tokens.data(), i, std::min(Impl::B, s.prefill_tokens - i), false);
+    int next = r.predict(temp, (s.prefill_tokens - 1) % Impl::B, false);
     s.prefill_ms = elapsed(start);
     s.prefill_tok_s = 1000 * s.prefill_tokens / s.prefill_ms;
     for (int i = 0; i < count; i++) {
@@ -651,10 +602,9 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
             break;
         tokens.push_back(next);
         start = Clock::now();
-        r.step(tokens.data(), tokens.size() - 1, s);
-        auto head = Clock::now();
-        next = r.predict(temp);
-        s.lm_head_ms += elapsed(head);
+        r.step(tokens.data(), tokens.size() - 1, 1, true);
+        next = r.predict(temp, 0, true);
+        r.timings(s);
         s.decode_ms += elapsed(start);
         s.decode_tokens++;
     }
