@@ -67,12 +67,19 @@ struct Device {
   LOAD(release, hip_free);
   LOAD(upload, hip_memcpy_h2d);
   LOAD(download, hip_memcpy_d2h);
-  LOAD(start, hip_event_start);
-  LOAD(stop, hip_event_elapsed_ms);
+  LOAD(mark, mark);
+  LOAD(interval, interval);
+  LOAD(pack, lm_head_pack_1bit);
+  LOAD(sieve, lm_head_sieve_q8_0_async);
+  LOAD(qsa, qsa_int8_decode_resident_async);
+  LOAD(qsa_batch, qsa_batch_async);
+  LOAD(axpy, vec_axpy_async);
+  LOAD(broadcast, broadcast_to_streams_async);
+  LOAD(rows, overflow_rows_async);
   LOAD(dn, fused_hc_deltanet_step_async);
   LOAD(f32, prefill_gemm_f32);
   LOAD(q8, prefill_gemm_q8_0);
-  LOAD(moe, moe_topk_q8_0_async);
+  LOAD(moe, moe_batch_async);
 #undef LOAD
   NavisaltHipFusedCtx *ctx = nullptr;
   std::vector<void *> allocations;
@@ -97,7 +104,7 @@ struct Device {
           capacity >= used)
         available = std::min(available, capacity - used);
     }
-    // Leave additional room for lazy BLAS workspaces, QSA staging and desktop
+    // Leave additional room for lazy BLAS workspaces, sieve scratch and desktop
     // activity.
     size_t margin = (size_t(reserve) + 1024) * mib;
     require(available > margin, "insufficient free VRAM");
@@ -145,20 +152,21 @@ struct Qwen4Engine::Impl {
   EngramReader engram;
   BpeTokenizer tokenizer;
   PluginRegistry registry;
-  Plugin<NavisaltModelVTable> model;
   Plugin<NavisaltBackendVTable> cpu;
   Device gpu;
   ExpertFrequencyTracker tracker;
-  HybridMoeDispatcher dispatcher;
+  static constexpr int shortlist = 1024;
+  uint32_t *signs, *candidates;
+  int32_t *best_id;
+  float *best_score, *scores, *scales;
   float *state, *mix, *rms, *comb, *beta, *decay, *norm, *streams, *combined,
       *key, *value;
-  float *input, *mid, *projected, *fw, *logits, *weights, *scratch, *reduced;
+  float *input, *mid, *projected, *fw, *weights, *scratch, *reduced;
   int32_t *ids;
   uint8_t *qw, *pool[3], *lm;
   int8_t *kv;
-  std::vector<int8_t> staging, packed;
   int next_token = 0;
-  Vec scales, host_logits = Vec(V), zero = Vec(30 * H * 128);
+  Vec zero = Vec(30 * H * 128);
   std::vector<uint8_t> expert;
   double step_ms = 0;
 
@@ -204,14 +212,10 @@ struct Qwen4Engine::Impl {
     open_files();
     std::string error;
     if (!registry.load_plugin(
-            NAVISALT_PLUGIN_DIR "/libnavisalt_model_qwen4_hip.so", &error) ||
-        !registry.load_plugin(
             NAVISALT_PLUGIN_DIR "/libnavisalt_backend_avx2.so", &error))
       throw std::runtime_error(error);
-    auto m = registry.find(NAVISALT_PLUGIN_MODEL, "qwen4_hip");
     auto a = registry.find(NAVISALT_PLUGIN_BACKEND, "avx2");
-    require(m && a, "missing Qwen4 or AVX2 plugin");
-    model.init(m->as_model());
+    require(a, "missing AVX2 plugin");
     cpu.init(a->as_backend());
     gpu.init(c.prefill_chunk, c.vram_reserve_mib);
     state = gpu.floats(zero.size());
@@ -229,25 +233,26 @@ struct Qwen4Engine::Impl {
     mid = gpu.floats(c.prefill_chunk * H);
     projected = gpu.floats(c.prefill_chunk * H);
     weights = gpu.floats(K, 1.f / K);
-    scratch = gpu.floats(K * I);
-    reduced = gpu.floats(H);
-    ids = gpu.buffer(K, std::vector<int32_t>(K));
-    staging.resize(2 * 4 * c.max_seq * 128);
-    packed.resize(staging.size());
-    scales.resize(4 * c.max_seq, .001f);
+    scratch = gpu.floats(c.prefill_chunk * K * I);
+    reduced = gpu.floats(c.prefill_chunk * H);
+    ids = gpu.buffer(L * c.prefill_chunk * K,
+                     std::vector<int32_t>(L * c.prefill_chunk * K));
+    std::vector<int8_t> staging(2 * 4 * c.max_seq * 128);
+    scales = gpu.floats(4 * c.max_seq, .001f);
     std::mt19937 rng(42);
     for (auto &x : staging)
       x = int(rng() % 127) - 63;
     kv = gpu.buffer(10 * staging.size(), staging);
-    // Seed the plugin's reusable upload buffers at maximum capacity.
-    Vec dummy(H);
-    attention(0, c.max_seq, dummy.data(), dummy.data());
     Vec pattern(H * H);
     for (auto &x : pattern)
       x = (int(rng() % 201) - 100) * .0002f;
     fw = gpu.buffer(L * pattern.size(), pattern);
 
-    logits = gpu.floats(V);
+    signs = gpu.buffer(size_t(V) * H / 32, std::vector<uint32_t>(mib));
+    candidates = gpu.buffer(shortlist, std::vector<uint32_t>(shortlist));
+    scores = gpu.floats(shortlist);
+    best_id = gpu.buffer(1, std::vector<int32_t>(1));
+    best_score = gpu.floats(1);
     expert.resize(3 * matrix);
     for (size_t i = 0; i < expert.size(); i += 34) {
       expert[i] = 0;
@@ -256,6 +261,7 @@ struct Qwen4Engine::Impl {
         expert[i + j] = uint8_t(int(rng() % 127) - 63);
     }
     lm = gpu.buffer(size_t(V) * H / 32 * 34, expert);
+    check(gpu.pack(gpu.ctx, lm, signs, V, H));
     qw = gpu.buffer(L * dense, expert);
     int count = std::min<size_t>(256, gpu.budget / (L * 3 * matrix));
     require(count >= K, "insufficient VRAM for resident top eight");
@@ -272,150 +278,165 @@ struct Qwen4Engine::Impl {
       tracker.set_vram_resident(l, hot);
   }
 
-  void attention(int layer, int len, const float *q, float *out) {
-    // The synchronous model ABI requires packed host KV arrays. Stage the
-    // synthetic prefix from the layer's fixed device allocation.
-    size_t bytes = size_t(len) * 4 * 128;
-    gpu.get(staging.data(), kv + layer * staging.size(), 2 * bytes);
-    // Convert token-major [len,2,4,128] into [2,4,len,128] so
-    // previous keys and values stay unchanged as the sequence grows.
-    for (int t = 0; t < len; ++t)
-      for (int h = 0; h < 8; ++h)
-        std::copy_n(staging.data() + (t * 8 + h) * 128, 128,
-                    packed.data() + (h * len + t) * 128);
-    check(model.api->qsa_int8_decode_f32(
-        model.ctx, q, packed.data(), scales.data(), packed.data() + bytes,
-        scales.data(), out, 16, 4, 128, len, 1.f / std::sqrt(128.f)));
-  }
-  void route(int l, int pos, const int32_t *override_ids, float *x,
-             LayerBucketProfile &p) {
-    auto t = Clock::now();
-    int32_t selected[K];
-    float w[K];
-    int count = info.resident_per_layer;
-    for (int i = 0; i < K; ++i) {
-      selected[i] =
-          override_ids ? override_ids[i] : (pos * 13 + l * 7 + i) % count;
-      require(selected[i] >= 0 && selected[i] < 256, "bad expert ID");
-      w[i] = 1.f / K;
-    }
-    // One cold expert every eight layers in the synthetic hot-routing trace.
-    if (!override_ids && count < 256 && (pos + l) % 8 == 0)
-      selected[K - 1] = 255;
-    tracker.record_routing(l, selected, K);
-    auto batch = [&](const int32_t *list, int n, float *out) {
-      gpu.put(input, x, H);
-      gpu.put(ids, list, n);
-      size_t offset = l * count * matrix;
-      check(gpu.moe(gpu.ctx, input, pool[0] + offset, pool[1] + offset,
-                    pool[2] + offset, ids, weights, scratch, reduced, n, H, I));
-      // The kernel already reduces the GPU subset with weights 1/K.
-      // Place its unweighted sum in row zero; dispatcher zeroes other rows.
-      gpu.get(out, reduced, H);
-      for (int i = 0; i < H; ++i)
-        out[i] *= K;
+  void overflow(float *x, int cold) {
+    float g[I], u[I], out[H];
+    auto gemv = [&](int offset, const float *src, float *dst, int rows,
+                    int cols) {
+      check(cpu.api->gemv_q8_0(cpu.ctx, expert.data() + offset * matrix, src,
+                               dst, rows, cols));
     };
-    auto overflow = [&](int, float *out) {
-      float g[I], u[I];
-      auto gemv = [&](int offset, const float *src, float *dst, int rows,
-                      int cols) {
-        check(cpu.api->gemv_q8_0(cpu.ctx, expert.data() + offset * matrix, src,
-                                 dst, rows, cols));
-      };
+    // Each CPU slot has the same synthetic triple, just like the resident pool.
+    float sum[H] = {};
+    for (int s = 0; s < cold; s++) {
       gemv(0, x, g, I, H);
       gemv(1, x, u, I, H);
       for (int i = 0; i < I; ++i)
         g[i] = g[i] * u[i] / (1.f + std::exp(-g[i]));
       gemv(2, g, out, H, I);
-    };
-    float y[H];
-    auto result = dispatcher.dispatch_layer(l, tracker, selected, w, K, H,
-                                            batch, overflow, y);
-    for (int i = 0; i < H; ++i)
-      x[i] += y[i];
-    finite(x, H);
-    p.moe_gpu_ms += result.gpu_ms;
-    p.moe_cpu_ms += result.cpu_ms;
-    p.moe_wall_ms += elapsed(t);
-  }
-
-  void block(int l, int token, int pos, float *x, int offset, const float *q,
-             const int32_t *selected, LayerBucketProfile &p) {
-    auto t = Clock::now();
-    if (l == 1 && info.real_model_opened) {
-      int32_t rows[16];
-      float ple[H];
-      for (int h = 0; h < 16; ++h)
-        rows[h] = (uint64_t(uint32_t(token)) * 65537 + pos * 17 + h * 104729) %
-                  engram.n_rows();
-      require(engram.gather_rows_f32(rows, 16, ple), "Engram read failed");
-      for (int i = 0; i < H; ++i)
-        x[i] += .01f * ple[i];
-      p.engram_ple_ms += elapsed(t);
-      t = Clock::now();
+      for (int i = 0; i < H; i++)
+        sum[i] += out[i] / K;
     }
-    if (l % 4 == 3) {
-      float y[H];
-      attention(l / 4, pos + 1, q, y);
-      for (int i = 0; i < H; ++i)
-        x[i] += y[i];
-      p.qsa_ms += elapsed(t);
-    } else {
-      float host[4 * H];
-      for (int s = 0; s < 4; ++s)
-        std::copy_n(x, H, host + s * H);
-      gpu.put(streams, host, 4 * H);
-      check(gpu.dn(gpu.ctx, streams, combined, mix, rms, comb,
-                   projected + offset, key, value, beta, decay,
-                   state + (l - l / 4) * H * 128, 4, 16, 128, 1e-6f, norm));
-      gpu.get(host, combined, 4 * H);
-      finite(host, 4 * H);
-      gpu.get(x, norm, H);
-      for (int i = 0; i < H; ++i)
-        x[i] = host[i] + .01f * x[i];
-      p.hc_deltanet_ms += elapsed(t);
-    }
-    route(l, pos, selected, x, p);
+    std::copy_n(sum, H, x);
   }
   void pass(int token, int pos, int b, const int32_t *selected,
             LayerBucketProfile &p, double *times, bool last) {
-    Vec x(b * H), q(b * H);
+    Vec x(b * H);
+    int count = info.resident_per_layer;
+    std::vector<int32_t> routes(L * b * K);
+    int override_cold = 0;
+    if (selected)
+      for (int i = 0; i < K; i++) {
+        require(selected[i] >= 0 && selected[i] < 256, "bad expert ID");
+        override_cold += selected[i] >= count;
+      }
+    for (int l = 0; l < L; l++)
+      for (int j = 0; j < b; j++) {
+        auto row = routes.data() + (l * b + j) * K;
+        for (int i = 0; i < K; i++)
+          row[i] =
+              selected ? selected[i] : ((pos + j) * 13 + l * 7 + i) % count;
+        if (!selected && count < 256 && (pos + j + l) % 8 == 0)
+          row[K - 1] = 255;
+        tracker.record_routing(l, row, K);
+        for (int i = 0; i < K; i++)
+          if (row[i] >= count)
+            row[i] = -1;
+      }
+    gpu.put(ids, routes.data(), routes.size());
     for (int j = 0; j < b; ++j)
       for (int i = 0; i < H; ++i)
         x[j * H + i] = (int((uint32_t(token) + j + i) % 101) - 50) * .002f;
-    for (int l = 0; l < L; ++l) {
-      auto t = Clock::now();
-      gpu.put(input, x.data(), x.size());
+    gpu.put(input, x.data(), x.size());
+    auto c = gpu.ctx;
+    auto mark = [&](int i) { check(gpu.mark(c, i)); };
+    auto interval = [&](int i, int j) {
       float ms;
+      check(gpu.interval(c, i, j, &ms));
+      return ms;
+    };
+    // Seven event slots per layer cover projections, mixer and GPU MoE.
+    // Read them only after the final output transfer completes.
+    constexpr int end = 7 * L;
+    bool has_overflow[L] = {};
+    for (int l = 0; l < L; ++l) {
+      int m = 7 * l;
+      mark(m);
+      check(gpu.f32(c, input, fw + size_t(l) * H * H, mid, b, H, H));
       if (times)
-        check(gpu.start(gpu.ctx));
-      check(gpu.f32(gpu.ctx, input, fw + size_t(l) * H * H, mid, b, H, H));
-      if (times) {
-        check(gpu.stop(gpu.ctx, &ms));
-        times[0] += ms;
-        check(gpu.start(gpu.ctx));
+        mark(m + 1);
+      check(gpu.q8(c, mid, qw + l * dense, projected, b, H, H));
+      mark(m + 2);
+      if (l == 1 && info.real_model_opened) {
+        auto t = Clock::now();
+        for (int j = 0; j < b; j++) {
+          int32_t rows[16];
+          for (int h = 0; h < 16; h++)
+            rows[h] = (uint64_t(uint32_t(token + j)) * 65537 + (pos + j) * 17 +
+                       h * 104729) %
+                      engram.n_rows();
+          require(engram.gather_rows_f32(rows, 16, x.data() + j * H),
+                  "Engram read failed");
+        }
+        gpu.put(mid, x.data(), x.size());
+        check(gpu.axpy(c, input, input, mid, .01f, b * H));
+        p.engram_ple_ms += elapsed(t);
       }
-      check(gpu.q8(gpu.ctx, mid, qw + l * dense, projected, b, H, H));
-      if (times) {
-        check(gpu.stop(gpu.ctx, &ms));
-        times[1] += ms;
+      mark(m + 3);
+      if (l % 4 == 3) {
+        auto cache_base = kv + size_t(l / 4) * cfg.max_seq * 8 * 128;
+        float scale = 1.f / std::sqrt(128.f);
+        if (b == 1)
+          check(gpu.qsa(c, projected, cache_base, scales, scales, mid, 16, 4,
+                        128, pos + 1, scale));
+        else
+          check(gpu.qsa_batch(c, projected, cache_base, scales, scales, mid, 16,
+                              4, 128, pos + 1, scale, b));
+        check(gpu.axpy(c, input, input, mid, 1, b * H));
+      } else {
+        // Recurrent state orders tokens within each layer on the HIP stream.
+        for (int j = 0; j < b; j++) {
+          auto row = input + j * H;
+          check(gpu.broadcast(c, streams, row, H, 4));
+          check(gpu.dn(c, streams, combined, mix, rms, comb, projected + j * H,
+                       key, value, beta, decay, state + (l - l / 4) * H * 128,
+                       4, 16, 128, 1e-6f, norm));
+          check(gpu.axpy(c, row, combined, norm, .01f, H));
+        }
       }
-      gpu.get(q.data(), projected, q.size());
-      finite(q.data(), q.size());
-      (l % 4 == 3 ? p.qsa_ms : p.hc_deltanet_ms) += elapsed(t);
-      for (int j = 0; j < b; ++j)
-        block(l, token + j, pos + j, x.data() + j * H, j * H, q.data() + j * H,
-              selected, p);
+      int first = selected ? 0 : (8 - (pos + l) % 8) % 8;
+      int cold = selected ? override_cold : int(count < 256);
+      int rows = cold && first < b ? 1 + (b - 1 - first) / 8 : 0;
+      mark(m + 4);
+      if (rows) {
+        check(gpu.rows(c, input + first * H, mid, H, 8, rows, 0));
+        gpu.get(x.data(), mid, rows * H);
+        has_overflow[l] = true;
+        mark(m + 5);
+      }
+      size_t offset = l * count * matrix;
+      check(gpu.moe(c, input, pool[0] + offset, pool[1] + offset,
+                    pool[2] + offset, ids + l * b * K, weights, scratch,
+                    reduced, K, H, I, b));
+      check(gpu.axpy(c, input, input, reduced, 1, b * H));
+      mark(m + 6);
+      if (rows) {
+        auto start = Clock::now();
+        for (int i = 0; i < rows; i++)
+          overflow(x.data() + i * H, cold);
+        p.moe_cpu_ms += elapsed(start);
+        gpu.put(mid, x.data(), rows * H);
+        check(gpu.rows(c, input + first * H, mid, H, 8, rows, 1));
+      }
     }
+    mark(end);
     if (last) {
-      auto t = Clock::now();
-      gpu.put(input, x.data() + (b - 1) * H, H);
-      check(gpu.q8(gpu.ctx, input, lm, logits, 1, H, V));
-      gpu.get(host_logits.data(), logits, V);
-      finite(host_logits.data(), V);
-      next_token = std::max_element(host_logits.begin(), host_logits.end()) -
-                   host_logits.begin();
-      p.lm_head_ms += elapsed(t);
+      check(gpu.sieve(c, input + (b - 1) * H, signs, lm, candidates, scores,
+                      best_id, best_score, V, H, shortlist));
+      mark(end + 1);
+      gpu.get(&next_token, best_id, 1);
+      float score;
+      gpu.get(&score, best_score, 1);
+      finite(&score, 1);
+      require(next_token >= 0 && next_token < V, "invalid LM winner");
+      p.lm_head_ms += interval(end, end + 1);
+    }
+    if (times) {
+      gpu.get(x.data(), input, x.size());
+      finite(x.data(), x.size());
+    }
+    for (int l = 0; l < L; l++) {
+      int m = 7 * l;
+      if (times) {
+        times[0] += interval(m, m + 1);
+        times[1] += interval(m + 1, m + 2);
+      }
+      (l % 4 == 3 ? p.qsa_ms : p.hc_deltanet_ms) +=
+          interval(m, m + 2) + interval(m + 3, m + 4);
+      double ms = interval(has_overflow[l] ? m + 5 : m + 4, m + 6);
+      p.moe_gpu_ms += ms;
+      // The next projection (or LM head) starts after the CPU residual
+      // has been applied. This includes both transfers and CPU/GPU overlap.
+      p.moe_wall_ms += has_overflow[l] ? interval(m + 4, m + 7) : ms;
     }
   }
   void reset() { gpu.put(state, zero.data(), zero.size()); }
@@ -493,8 +514,9 @@ void Qwen4Engine::run_decode_bench(int n, LayerBucketProfile *out,
   a.moe_wall_ms = sum.moe_wall_ms / n;
   a.lm_head_ms = sum.lm_head_ms / n;
   printf("40-layer synthetic PURE_AR %.3f tok/s BEST %.3f tok/s (%d steps)\n"
-         "ms/t including dense projections | HC+DN %.3f QSA %.3f PLE %.3f MoE "
-         "wall %.3f (GPU %.3f CPU %.3f) LM %.3f total %.3f\n"
+         "ms/t GPU events including dense projections, host PLE and overflow "
+         "(overlap possible) | HC+DN %.3f QSA %.3f PLE %.3f MoE "
+         "wall %.3f (GPU %.3f CPU %.3f) LM sign top-1024 %.3f total %.3f\n"
          "VmRSS %lu kB VmSwap %lu kB amd-evicted-vram %s\n",
          a.tok_per_s, *best, n, a.hc_deltanet_ms, a.qsa_ms, a.engram_ple_ms,
          a.moe_wall_ms, a.moe_gpu_ms, a.moe_cpu_ms, a.lm_head_ms, a.total_ms,

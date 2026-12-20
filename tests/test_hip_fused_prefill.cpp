@@ -47,6 +47,11 @@ struct Device {
     LOAD(prefill_gemm_f32);
     LOAD(prefill_gemm_q8_0);
     LOAD(moe_topk_q8_0_async);
+    LOAD(moe_batch_async);
+    LOAD(lm_head_pack_1bit);
+    LOAD(lm_head_sieve_q8_0_async);
+    LOAD(qsa_int8_decode_resident_async);
+    LOAD(qsa_batch_async);
 #undef LOAD
     explicit Device(void *handle) : lib(handle) { CHECK(hip_fused_create(&ctx, 256)); }
     ~Device() {
@@ -198,6 +203,93 @@ float dot(const float *x, const Block *w, int K) {
     }
     return sum;
 }
+void sieve(Device &gpu) {
+    constexpr int H = 2048, V = 4099, K = 1024;
+    auto x = random_vec(H);
+    auto w = pool(size_t(V) * H);
+    // The final row attains the maximum possible exact dot. The other
+    // random rows exercise selection, including ties at the cutoff.
+    for (int i = 0; i < H; i++) {
+        auto &block = w[(V - 1) * (H / 32) + i / 32];
+        block.scale = 0x1400;
+        block.qs[i % 32] = x[i] >= 0 ? 127 : -127;
+    }
+    std::vector<int> order(V), similarity(V);
+    Vec ref(V);
+    for (int r = 0; r < V; r++) {
+        order[r] = r;
+        auto row = w.data() + r * (H / 32);
+        ref[r] = dot(x.data(), row, H);
+        for (int i = 0; i < H; i++)
+            similarity[r] += (x[i] >= 0) == (row[i / 32].qs[i % 32] >= 0);
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [&](int a, int b) { return similarity[a] > similarity[b]; });
+    order.resize(K);
+    std::sort(order.begin(), order.end());
+    auto dw = gpu.put(w);
+    auto sign = gpu.alloc<uint32_t>(V * (H / 32)), ids = gpu.alloc<uint32_t>(K);
+    auto dx = gpu.put(x), scores = gpu.alloc(K), value = gpu.alloc(1);
+    auto best = gpu.alloc<int32_t>(1);
+    CHECK(gpu.lm_head_pack_1bit(gpu.ctx, dw, sign, V, H));
+    CHECK(gpu.lm_head_sieve_q8_0_async(gpu.ctx, dx, sign, dw, ids, scores, best, value, V, H, K));
+    std::vector<uint32_t> got(K);
+    int32_t id;
+    CHECK(gpu.hip_memcpy_d2h(gpu.ctx, got.data(), ids, K * sizeof(uint32_t)));
+    CHECK(gpu.hip_memcpy_d2h(gpu.ctx, &id, best, sizeof(id)));
+    Vec want(K);
+    for (int i = 0; i < K; i++)
+        want[i] = ref.at(got[i]);
+    std::sort(got.begin(), got.end());
+    if (!std::equal(got.begin(), got.end(), order.begin()) ||
+        id != std::max_element(ref.begin(), ref.end()) - ref.begin())
+        throw std::runtime_error("Wrong shortlist or exact winner");
+    error({ref[id]}, gpu.get(value, 1), 1e-4f);
+    printf("LM sign top-1024 winner %d max_abs_err %.9g\n", id, error(want, gpu.get(scores, K), 1e-4f));
+}
+void resident(Device &gpu) {
+    constexpr int N = 16, M = 4, D = 128, T = 137, B = 3;
+    Vec q = random_vec(B * N * D, 2), ks(T * M), vs(T * M), ref(B * N * D);
+    std::vector<int8_t> kv(T * 2 * M * D);
+    for (auto &v : kv)
+        v = int(rng() % 255) - 127;
+    for (int i = 0; i < T * M; i++) {
+        ks[i] = .002f * (1 + i % 19);
+        vs[i] = .001f * (1 + i % 11);
+    }
+    float scale = 1 / std::sqrt(float(D));
+    auto dq = gpu.put(q), dk = gpu.put(ks), dv = gpu.put(vs), out = gpu.alloc(B * N * D);
+    auto cache = gpu.put(kv);
+    for (int first : {1, T - B + 1}) {
+        for (int b = 0; b < B; b++)
+            for (int h = 0; h < N; h++) {
+                int g = h / (N / M), offset = (b * N + h) * D;
+                Vec logits(first + b);
+                for (int t = 0; t < first + b; t++) {
+                    for (int i = 0; i < D; i++)
+                        logits[t] += q[offset + i] * (kv[(t * 2 * M + g) * D + i] * ks[t * M + g]);
+                    logits[t] *= scale;
+                }
+                float peak = *std::max_element(logits.begin(), logits.end()), z = 0;
+                for (auto &v : logits) {
+                    v = std::exp(v - peak);
+                    z += v;
+                }
+                for (int i = 0; i < D; i++) {
+                    float sum = 0;
+                    for (int t = 0; t < first + b; t++)
+                        sum += logits[t] * kv[(t * 2 * M + M + g) * D + i] * vs[t * M + g];
+                    ref[offset + i] = sum / z;
+                }
+            }
+        CHECK(
+            gpu.qsa_int8_decode_resident_async(gpu.ctx, dq, cache, dk, dv, out, N, M, D, first, scale));
+        error(Vec(ref.begin(), ref.begin() + N * D), gpu.get(out, N * D), 1e-4f);
+        CHECK(gpu.qsa_batch_async(gpu.ctx, dq, cache, dk, dv, out, N, M, D, first, scale, B));
+        printf("Resident QSA first_len=%d max_abs_err %.9g\n", first,
+               error(ref, gpu.get(out, ref.size()), 1e-4f));
+    }
+}
 void gemm(Device &gpu, int B, int K, int N, bool quant) {
     auto a = random_vec(B * K);
     auto x = gpu.put(a), out = gpu.alloc(B * N);
@@ -251,6 +343,24 @@ void moe(Device &gpu) {
             out[h] += weights[s] * dot(tmp.data() + s * I, down.data() + (ids[s] * H + h) * (I / 32), I);
     printf("MoE K=8 max_abs_err scratch=%.9g out=%.9g %.3f us/all 8 experts\n",
            error(tmp, gpu.get(scratch, A * I), 5e-3f), error(out, gpu.get(result, H), 5e-3f), ms * 1000);
+    // Compare mixed routing to the CPU reference, masking one slot in
+    // row two and routing row three entirely through CPU overflow.
+    auto routes = ids;
+    routes.insert(routes.end(), ids.begin(), ids.end());
+    routes.back() = -1;
+    routes.resize(3 * A, -1);
+    Vec batch;
+    for (int b = 0; b < 3; b++)
+        batch.insert(batch.end(), x.begin(), x.end());
+    auto outputs = gpu.alloc(3 * H);
+    CHECK(gpu.moe_batch_async(gpu.ctx, gpu.put(batch), g, u, d, gpu.put(routes), wt,
+                              gpu.alloc(3 * A * I), outputs, A, H, I, 3));
+    out.resize(3 * H);
+    for (int h = 0; h < H; h++)
+        for (int s = 0; s < A - 1; s++)
+            out[H + h] +=
+                weights[s] * dot(tmp.data() + s * I, down.data() + (ids[s] * H + h) * (I / 32), I);
+    error(out, gpu.get(outputs, 3 * H), 5e-3f);
 }
 // Some amdgpu drivers expose eviction only on the process DRM descriptors.
 bool read_eviction(uint64_t &kib) {
@@ -280,7 +390,11 @@ int main() {
             gemm(gpu, 256, 2048, 2048, false);
             gemm(gpu, 128, 2048, 512, true);
             gemm(gpu, 5, 96, 67, true);
+            gemm(gpu, 1, 2048, 67, true);
+            gemm(gpu, 1, 2048, 67, false);
             moe(gpu);
+            sieve(gpu);
+            resident(gpu);
             auto mem = navisalt::probe_process_mem();
             uint64_t evicted = 0;
             bool available = read_eviction(evicted);

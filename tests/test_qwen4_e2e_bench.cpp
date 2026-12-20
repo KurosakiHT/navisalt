@@ -32,7 +32,7 @@ int main() try {
   }
   memory(p);
   PrefillBenchResult f;
-  engine.run_prefill_bench(128, &f);
+  engine.run_prefill_bench(256, &f);
   printf("40-layer synthetic prefill %.3f tok/s | %.3f TFLOP/s %.3f GFLOP/s\n",
          f.tok_per_s, f.hipblas_tflops, f.q8_gemm_gflops);
   memory(engine.status());
@@ -43,6 +43,15 @@ int main() try {
   expect(std::isfinite(p.engram_ple_ms) && std::isfinite(p.moe_cpu_ms) &&
              (p.resident_per_layer == 256 || p.moe_cpu_ms > 0),
          "invalid I/O or overflow timing");
+  int32_t hot[] = {0, 1, 2, 3, 4, 5, 6, 7},
+          cold[] = {248, 249, 250, 251, 252, 253, 254, 255};
+  LayerBucketProfile step;
+  engine.run_decode_step(0, 0, hot, &step);
+  expect(step.moe_cpu_ms == 0 && step.moe_gpu_ms > 0, "resident routing");
+  engine.run_decode_step(1, 1, cold, &step);
+  expect(p.resident_per_layer == 256 || step.moe_cpu_ms > 0,
+         "forced CPU overflow");
+  memory(engine.status());
   for (bool mtp : {false, true}) {
     SpecBenchResult s;
     engine.run_spec_sim_bench(32, mtp, &s);
