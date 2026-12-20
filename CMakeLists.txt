@@ -110,5 +110,5 @@ if(NAVISALT_HIPCC)
     add_dependencies(test_rdna2_hip_backend navisalt_backend_rdna2_hip navisalt_backend_avx2)
     add_test(NAME test_rdna2_hip_backend COMMAND test_rdna2_hip_backend)
 endif()
-
 add_subdirectory(plugins/quant_gguf)
+add_subdirectory(plugins/model_qwen4_hip)
