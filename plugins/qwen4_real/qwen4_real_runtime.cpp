@@ -276,6 +276,8 @@ struct Qwen4RealRuntime::Impl {
     static constexpr int B = NAVISALT_A2_BATCH;
     float *residual, *inj, *projections, *context, *emb;
     std::unique_ptr<Mtp> mtp;
+    NavisaltMtpHead draft_head{};
+    static constexpr int draft_shortlist = 1024;
     std::vector<float> staging = std::vector<float>(B * H);
     bool sparse = false;
     int resident = 0;
@@ -417,8 +419,23 @@ struct Qwen4RealRuntime::Impl {
                     l.delta.saved_state = gpu.alloc<uint16_t>(4 * state_size);
                 }
         }
-        if (cfg.spec_mode == SpecMode::MTP)
+        if (cfg.spec_mode == SpecMode::MTP) {
             mtp = std::make_unique<Mtp>(m, gpu, cfg.max_seq);
+            // Draft-only sign-bit shortlist over the LM head. Packed signs are
+            // immutable; share the target sieve buffer when it is enabled.
+            draft_head.sign = sign ? reinterpret_cast<unsigned *>(sign)
+                             : gpu.alloc<unsigned>(size_t(V) * (D / 32));
+            draft_head.xsign = gpu.alloc<unsigned>(D / 32);
+            draft_head.histogram = gpu.alloc<int>(D + 1);
+            draft_head.similarity = gpu.alloc<int>(V);
+            draft_head.offsets = gpu.alloc<int>((V + 255) / 256);
+            draft_head.state = gpu.alloc<int>(3);
+            draft_head.ids = gpu.alloc<unsigned>(draft_shortlist);
+            draft_head.scores = gpu.alloc<float>(draft_shortlist);
+            draft_head.shortlist = draft_shortlist;
+            check(navisalt_mtp_head_pack(gpu.stream, lm, &draft_head, V, D));
+            check(navisalt_hip_a2_sync(gpu.ctx));
+        }
         size_t available = free_vram(), reserve = size_t(cfg.vram_reserve_mib) << 20;
         require(available > reserve, "Insufficient VRAM for reserve");
         resident = std::min<size_t>(256, (available - reserve) / stride);
@@ -535,8 +552,7 @@ struct Qwen4RealRuntime::Impl {
         float gates[] = {config.conf_k1, config.conf_k2, config.conf_k3};
         for (int j = 0; j < limit; j++) {
             draft_forward(token, pos + j, false);
-            check(navisalt_hip_a2_q8_0_gemv_async(gpu.ctx, lm, mtp->mixed, gpu.y, V, D));
-            check(navisalt_mtp_argmax_conf(gpu.stream, gpu.y, V, mtp->result));
+            check(navisalt_mtp_head_run(gpu.stream, mtp->mixed, lm, &draft_head, V, D, mtp->result));
             NavisaltMtpResult res{};
             check(navisalt_hip_a2_d2h(gpu.ctx, &res, mtp->result, sizeof res));
             conf[j] = res.conf;

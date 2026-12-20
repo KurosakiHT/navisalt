@@ -16,6 +16,19 @@ typedef struct {
     int32_t token;
     float conf;
 } NavisaltMtpResult;
+// Draft-only LM head: 1-bit sign shortlist over the Q8_0 LM matrix, then exact
+// Q8_0 reranking of the shortlisted rows. sign is shared/immutable once packed.
+typedef struct {
+    unsigned *sign;     // [vocab * dim/32]
+    unsigned *xsign;    // [dim/32]
+    int *histogram;     // [dim+1]
+    int *similarity;    // [vocab]
+    int *offsets;       // [(vocab+255)/256]
+    int *state;         // [3] threshold, above, cursor
+    unsigned *ids;      // [shortlist]
+    float *scores;      // [shortlist]
+    int shortlist;
+} NavisaltMtpHead;
 typedef struct {
     const float *hn, *en, *hc_attn_norm, *hc_ffn_norm, *head_norm, *shexp_gate;
     const float *attn_k_norm, *attn_q_norm, *idx_k_norm, *idx_q_norm, *router;
@@ -55,6 +68,10 @@ int navisalt_mtp_moe(void *stream, NavisaltMtpWeights w, const float *mixed, con
                      const float *weights, float *inter, float *out_tmp, float *hidden, const float *inject,
                      int d);
 int navisalt_mtp_argmax_conf(void *stream, const float *logits, int vocab, NavisaltMtpResult *result);
+int navisalt_mtp_head_pack(void *stream, const void *lm_q8, NavisaltMtpHead *head, int vocab,
+                           int dim);
+int navisalt_mtp_head_run(void *stream, const float *x, const void *lm_q8, const NavisaltMtpHead *head,
+                          int vocab, int dim, NavisaltMtpResult *result);
 #ifdef __cplusplus
 }
 #endif
