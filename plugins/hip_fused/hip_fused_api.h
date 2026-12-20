@@ -17,6 +17,33 @@ int navisalt_hip_memcpy_d2h(NavisaltHipFusedCtx *, void *dst, const void *src, s
 int navisalt_hip_event_start(NavisaltHipFusedCtx *);
 int navisalt_hip_event_elapsed_ms(NavisaltHipFusedCtx *, float *ms);
 
+// Record stream markers [0,320) and read intervals after the caller's final download.
+int navisalt_mark(NavisaltHipFusedCtx *, int index);
+int navisalt_interval(NavisaltHipFusedCtx *, int begin, int end, float *ms);
+// Sign rows [vocab, hidden/32]. Unsorted candidate arrays contain k entries.
+// Supports vocab <= 262144 and hidden <= 8192. Similarity ties favor lower IDs.
+int navisalt_lm_head_pack_1bit(NavisaltHipFusedCtx *, const void *, uint32_t *, int vocab, int hidden);
+int navisalt_lm_head_sieve_q8_0_async(NavisaltHipFusedCtx *, const float *x, const uint32_t *sign,
+                                      const void *w, uint32_t *ids, float *scores, int32_t *best_id,
+                                      float *best_score, int vocab, int hidden, int k);
+// KV [token,2,kv_heads,dim], scales [token,kv_heads]. dim <= 128.
+int navisalt_qsa_int8_decode_resident_async(NavisaltHipFusedCtx *, const float *q, const int8_t *kv,
+                                            const float *ks, const float *vs, float *out, int heads,
+                                            int kv_heads, int dim, int len, float scale);
+int navisalt_qsa_batch_async(NavisaltHipFusedCtx *, const float *q, const int8_t *kv, const float *ks,
+                             const float *vs, float *out, int heads, int kv_heads, int dim,
+                             int first_len, float scale, int batch);
+int navisalt_overflow_rows_async(NavisaltHipFusedCtx *, float *x, float *rows, int hidden, int stride,
+                                 int count, int add);
+int navisalt_vec_axpy_async(NavisaltHipFusedCtx *, float *dst, const float *base, const float *x,
+                            float alpha, int n);
+int navisalt_broadcast_to_streams_async(NavisaltHipFusedCtx *, float *dst, const float *src, int n,
+                                        int streams);
+// ids[batch,active] uses -1 for CPU slots. weights[active] shared across rows.
+int navisalt_moe_batch_async(NavisaltHipFusedCtx *, const float *x, const void *gate, const void *up,
+                             const void *down, const int32_t *ids, const float *weights, float *scratch,
+                             float *out, int active, int hidden, int inter, int batch);
+
 // State [heads,dim,dim] must be initialized before step. Transfer counts in floats.
 int navisalt_fused_hc_deltanet_alloc(float **state, int heads, int dim);
 int navisalt_fused_hc_deltanet_free(float *state);

@@ -6,7 +6,17 @@
 #include <new>
 
 using Ctx = NavisaltHipFusedCtx;
+namespace {
+constexpr int max_vocab = 262144, max_hidden = 8192;
+struct Sieve {
+    unsigned signs[max_hidden / 32];
+    int histogram[max_hidden + 1], similarity[max_vocab];
+    int above, cursor, threshold, offsets[max_vocab / 256];
+};
+} // namespace
 struct NavisaltHipFusedCtx {
+    Sieve *work{};
+    hipEvent_t marks[320]{};
     hipStream_t stream{};
     hipEvent_t start{}, stop{};
     hipblasHandle_t blas{};
@@ -17,6 +27,11 @@ void navisalt_hip_fused_destroy(Ctx *c) {
         return;
     if (c->stream)
         (void)hipStreamSynchronize(c->stream);
+    for (auto event : c->marks)
+        if (event)
+            (void)hipEventDestroy(event);
+    if (c->work)
+        (void)hipFree(c->work);
     if (c->blas)
         (void)hipblasDestroy(c->blas);
     if (c->start)
@@ -38,7 +53,8 @@ int navisalt_hip_fused_create(Ctx **out, int max) {
         return -1;
     c->capacity = max;
     if (hipStreamCreateWithFlags(&c->stream, hipStreamNonBlocking) || hipEventCreate(&c->start) ||
-        hipEventCreate(&c->stop) || hipblasCreate(&c->blas) || hipblasSetStream(c->blas, c->stream)) {
+        hipEventCreate(&c->stop) || hipMalloc(&c->work, sizeof(Sieve)) || hipblasCreate(&c->blas) ||
+        hipblasSetStream(c->blas, c->stream)) {
         navisalt_hip_fused_destroy(c);
         return -1;
     }
@@ -212,7 +228,10 @@ __device__ float dot(const Q8 *w, const float *x, int width) {
 __global__ void gate_up(const float *x, const Q8 *g, const Q8 *u, const int32_t *ids, float *tmp, int H,
                         int I) {
     int slot = blockIdx.y, row = blockIdx.x * 8 + threadIdx.x / 32;
-    if (row >= I)
+    x += size_t(blockIdx.z) * H;
+    ids += blockIdx.z * gridDim.y;
+    tmp += size_t(blockIdx.z) * gridDim.y * I;
+    if (row >= I || ids[slot] < 0)
         return;
     size_t off = (size_t(ids[slot]) * I + row) * (H / 32);
     float a = dot(g + off, x, H), b = dot(u + off, x, H);
@@ -222,11 +241,15 @@ __global__ void gate_up(const float *x, const Q8 *g, const Q8 *u, const int32_t 
 __global__ void reduce_down(const Q8 *d, const int32_t *ids, const float *weights, const float *tmp,
                             float *out, int active, int H, int I) {
     int row = blockIdx.x * 8 + threadIdx.x / 32;
+    ids += blockIdx.y * active;
+    tmp += size_t(blockIdx.y) * active * I;
+    out += size_t(blockIdx.y) * H;
     if (row >= H)
         return;
     float sum = 0;
     for (int s = 0; s < active; s++)
-        sum += weights[s] * dot(d + (size_t(ids[s]) * H + row) * (I / 32), tmp + size_t(s) * I, I);
+        if (ids[s] >= 0)
+            sum += weights[s] * dot(d + (size_t(ids[s]) * H + row) * (I / 32), tmp + size_t(s) * I, I);
     if (threadIdx.x % 32 == 0)
         out[row] = sum;
 }
@@ -244,9 +267,255 @@ int navisalt_fused_hc_deltanet_step_async(Ctx *c, const float *in, float *out, c
         in, out, mix, w, comb, q, k, v, beta, decay, state, streams, heads, d, eps, norm);
     return hipGetLastError();
 }
+namespace {
+__global__ void pack_weights(const Q8 *w, unsigned *sign, int blocks) {
+    int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (i >= blocks)
+        return;
+    unsigned mask = __ballot(w[i].qs[lane] >= 0);
+    if (!lane)
+        sign[i] = mask;
+}
+__global__ void prepare(const float *x, Sieve *s, int h) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i <= h)
+        s->histogram[i] = 0;
+    if (i < h) {
+        unsigned mask = __ballot(x[i] >= 0);
+        if (!(i % 32))
+            s->signs[i / 32] = mask;
+    }
+}
+__global__ void rank_signs(Sieve *s, const unsigned *w, int n, int words) {
+    int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (i >= n)
+        return;
+    int sim = 0;
+    for (int j = lane; j < words; j += 32)
+        sim += __popc(~(s->signs[j] ^ w[i * words + j]));
+    for (int d = 16; d; d >>= 1)
+        sim += __shfl_down(sim, d, 32);
+    if (!lane) {
+        s->similarity[i] = sim;
+        atomicAdd(s->histogram + sim, 1);
+    }
+}
+// Reserve the first slots for scores strictly above the cutoff. Prefix sums
+// over tied rows then give a deterministic shortlist even for repeated weights.
+__global__ void cutoff(Sieve *s, int h, int k) {
+    int above = 0;
+    while (above + s->histogram[h] < k)
+        above += s->histogram[h--];
+    s->threshold = h;
+    s->above = above;
+    s->cursor = 0;
+}
+__global__ void count_ties(Sieve *s, int n) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    int count = __syncthreads_count(i < n && s->similarity[i] == s->threshold);
+    if (!threadIdx.x)
+        s->offsets[blockIdx.x] = count;
+}
+__global__ void prefix(Sieve *s, int blocks) {
+    int total = s->above;
+    for (int i = 0; i < blocks; i++) {
+        int count = s->offsets[i];
+        s->offsets[i] = total;
+        total += count;
+    }
+}
+__global__ void select_rows(Sieve *s, unsigned *ids, int n, int k) {
+    __shared__ int counts[8];
+    int t = threadIdx.x, i = blockIdx.x * 256 + t, lane = t % 32;
+    int sim = i < n ? s->similarity[i] : -1;
+    unsigned mask = __ballot(sim == s->threshold);
+    if (!lane)
+        counts[t / 32] = __popc(mask);
+    __syncthreads();
+    if (sim > s->threshold)
+        ids[atomicAdd(&s->cursor, 1)] = i;
+    if (sim == s->threshold) {
+        int slot = s->offsets[blockIdx.x] + __popc(mask & ((1u << lane) - 1));
+        for (int j = 0; j < t / 32; j++)
+            slot += counts[j];
+        if (slot < k)
+            ids[slot] = i;
+    }
+}
+__global__ void gemv_f32(const float *x, const float *w, float *out, int h, int n) {
+    int i = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (i >= n)
+        return;
+    float sum = 0;
+    for (size_t j = lane; j < size_t(h); j += 32)
+        sum += x[j] * w[size_t(i) * h + j];
+    sum = wave_sum(sum);
+    if (!lane)
+        out[i] = sum;
+}
+__global__ void gemv(const float *x, const Q8 *w, float *out, int h, int n, const unsigned *ids) {
+    int i = blockIdx.x * 8 + threadIdx.x / 32;
+    if (i >= n)
+        return;
+    float sum = dot(w + size_t(ids ? ids[i] : i) * (h / 32), x, h);
+    if (!(threadIdx.x % 32))
+        out[i] = sum;
+}
+__global__ void winner(const unsigned *ids, const float *scores, int *best, float *value, int k) {
+    __shared__ float v[256];
+    __shared__ int id[256];
+    int t = threadIdx.x;
+    float a = -INFINITY;
+    int b = INT_MAX;
+    for (int i = t; i < k; i += 256) {
+        float y = isfinite(scores[i]) ? scores[i] : INFINITY;
+        if (y > a || (y == a && int(ids[i]) < b)) {
+            a = y;
+            b = ids[i];
+        }
+    }
+    v[t] = a;
+    id[t] = b;
+    for (int d = 128; d; d >>= 1) {
+        __syncthreads();
+        if (t < d && (v[t + d] > v[t] || (v[t + d] == v[t] && id[t + d] < id[t]))) {
+            v[t] = v[t + d];
+            id[t] = id[t + d];
+        }
+    }
+    if (!t) {
+        *best = id[0];
+        *value = v[0];
+    }
+}
+// Each wave processes a strided subsequence. Merge the eight online
+// softmax accumulators in a common exponential scale.
+__global__ void attention(const float *q, const int8_t *kv, const float *ks, const float *vs, float *out,
+                          int heads, int nh, int d, int first, float scale) {
+    __shared__ float peak[8], denom[8], values[8][128];
+    int head = blockIdx.x % heads, b = blockIdx.x / heads, h = head / (heads / nh);
+    int lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    size_t off = size_t(blockIdx.x) * d;
+    float query[4] = {}, acc[4] = {}, high = -INFINITY, z = 0;
+    for (int j = 0; j < 4; j++)
+        if (lane + 32 * j < d)
+            query[j] = q[off + lane + 32 * j];
+    for (int t = wave; t < first + b; t += 8) {
+        size_t idx = size_t(t) * nh + h;
+        auto key = kv + (size_t(t) * 2 * nh + h) * d;
+        float sum = 0;
+        for (int j = 0; j < 4; j++)
+            if (lane + 32 * j < d)
+                sum += query[j] * key[lane + 32 * j];
+        float score = __shfl(wave_sum(sum), 0, 32) * ks[idx] * scale;
+        float m = fmaxf(high, score), a = expf(high - m), w = expf(score - m);
+        z = z * a + w;
+        high = m;
+        for (int j = 0; j < 4; j++)
+            if (lane + 32 * j < d)
+                acc[j] = acc[j] * a + w * vs[idx] * key[nh * d + lane + 32 * j];
+    }
+    if (!lane) {
+        peak[wave] = high;
+        denom[wave] = z;
+    }
+    for (int j = 0; j < 4; j++)
+        values[wave][lane + j * 32] = acc[j];
+    __syncthreads();
+    int i = threadIdx.x;
+    if (i < d) {
+        float m = peak[0], total = 0, sum = 0;
+        for (int j = 1; j < 8; j++)
+            m = fmaxf(m, peak[j]);
+        for (int j = 0; j < 8; j++) {
+            float a = expf(peak[j] - m);
+            total += denom[j] * a;
+            sum += values[j][i] * a;
+        }
+        out[off + i] = sum / total;
+    }
+}
+__global__ void axpy(float *dst, const float *base, const float *x, float alpha, int n) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n)
+        dst[i] = base[i] + alpha * x[i];
+}
+__global__ void broadcast(float *dst, const float *src, int n) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i < n)
+        dst[blockIdx.y * n + i] = src[i];
+}
+} // namespace
+int navisalt_mark(Ctx *c, int i) {
+    if (!c || i < 0 || i >= 320)
+        return -1;
+    if (!c->marks[i] && hipEventCreate(&c->marks[i]))
+        return -1;
+    return hipEventRecord(c->marks[i], c->stream);
+}
+int navisalt_interval(Ctx *c, int i, int j, float *ms) {
+    if (!c || !ms || i < 0 || j < 0 || i >= 320 || j >= 320 || !c->marks[i] || !c->marks[j])
+        return -1;
+    return hipEventElapsedTime(ms, c->marks[i], c->marks[j]);
+}
+int navisalt_lm_head_pack_1bit(Ctx *c, const void *w, unsigned *sign, int n, int h) {
+    if (!c || !w || !sign || n <= 0 || n > max_vocab || h <= 0 || h > max_hidden || h % 32)
+        return -1;
+    int blocks = n * (h / 32);
+    pack_weights<<<(blocks + 7) / 8, 256, 0, c->stream>>>(static_cast<const Q8 *>(w), sign, blocks);
+    return hipGetLastError();
+}
+int navisalt_lm_head_sieve_q8_0_async(Ctx *c, const float *x, const unsigned *sign, const void *w,
+                                      unsigned *ids, float *scores, int *best, float *value, int n,
+                                      int h, int k) {
+    if (!c || !x || !sign || !w || !ids || !scores || !best || !value || n <= 0 || n > max_vocab ||
+        h <= 0 || h > max_hidden || h % 32 || k <= 0 || k > n)
+        return -1;
+    auto s = c->work;
+    int blocks = (n + 255) / 256;
+    prepare<<<h / 256 + 1, 256, 0, c->stream>>>(x, s, h);
+    rank_signs<<<(n + 7) / 8, 256, 0, c->stream>>>(s, sign, n, h / 32);
+    cutoff<<<1, 1, 0, c->stream>>>(s, h, k);
+    count_ties<<<blocks, 256, 0, c->stream>>>(s, n);
+    prefix<<<1, 1, 0, c->stream>>>(s, blocks);
+    select_rows<<<blocks, 256, 0, c->stream>>>(s, ids, n, k);
+    gemv<<<(k + 7) / 8, 256, 0, c->stream>>>(x, static_cast<const Q8 *>(w), scores, h, k, ids);
+    winner<<<1, 256, 0, c->stream>>>(ids, scores, best, value, k);
+    return hipGetLastError();
+}
+int navisalt_qsa_batch_async(Ctx *c, const float *q, const int8_t *kv, const float *ks, const float *vs,
+                             float *out, int heads, int nh, int d, int len, float scale, int b) {
+    if (!c || !q || !kv || !ks || !vs || !out || heads <= 0 || nh <= 0 || heads % nh || d <= 0 ||
+        d > 128 || nh > INT_MAX / d || len <= 0 || b <= 0 || b > c->capacity || heads > INT_MAX / b ||
+        len > INT_MAX - b - 8)
+        return -1;
+    attention<<<heads * b, 256, 0, c->stream>>>(q, kv, ks, vs, out, heads, nh, d, len, scale);
+    return hipGetLastError();
+}
+int navisalt_qsa_int8_decode_resident_async(Ctx *c, const float *q, const int8_t *kv, const float *ks,
+                                            const float *vs, float *out, int heads, int nh, int d,
+                                            int len, float scale) {
+    return navisalt_qsa_batch_async(c, q, kv, ks, vs, out, heads, nh, d, len, scale, 1);
+}
+int navisalt_vec_axpy_async(Ctx *c, float *dst, const float *base, const float *x, float alpha, int n) {
+    if (!c || !dst || !base || !x || n <= 0)
+        return -1;
+    axpy<<<(n + 255u) / 256, 256, 0, c->stream>>>(dst, base, x, alpha, n);
+    return hipGetLastError();
+}
+int navisalt_broadcast_to_streams_async(Ctx *c, float *dst, const float *src, int n, int streams) {
+    if (!c || !dst || !src || n <= 0 || streams <= 0)
+        return -1;
+    broadcast<<<dim3((n + 255u) / 256, streams), 256, 0, c->stream>>>(dst, src, n);
+    return hipGetLastError();
+}
 int navisalt_prefill_gemm_f32(Ctx *c, const float *a, const float *w, float *out, int B, int K, int N) {
     if (!c || !a || !w || !out || B <= 0 || B > c->capacity || K <= 0 || N <= 0)
         return -1;
+    if (B == 1) {
+        gemv_f32<<<(N + 7u) / 8, 256, 0, c->stream>>>(a, w, out, K, N);
+        return hipGetLastError();
+    }
     const float one = 1, zero = 0;
     // Row-major W and A are K-by-N and K-by-B column-major views.
     return hipblasSgemm(c->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, B, K, &one, w, K, a, K, &zero, out, N);
@@ -254,6 +523,10 @@ int navisalt_prefill_gemm_f32(Ctx *c, const float *a, const float *w, float *out
 int navisalt_prefill_gemm_q8_0(Ctx *c, const float *a, const void *w, float *out, int B, int K, int N) {
     if (!c || !a || !w || !out || B <= 0 || B > c->capacity || K <= 0 || K % 32 || N <= 0)
         return -1;
+    if (B == 1) {
+        gemv<<<(N + 7u) / 8, 256, 0, c->stream>>>(a, static_cast<const Q8 *>(w), out, K, N, nullptr);
+        return hipGetLastError();
+    }
     prefill<<<dim3((N + 63u) / 64, (B + 63u) / 64), 256, 0, c->stream>>>(a, static_cast<const Q8 *>(w),
                                                                          out, B, K, N);
     return hipGetLastError();
@@ -261,15 +534,39 @@ int navisalt_prefill_gemm_q8_0(Ctx *c, const float *a, const void *w, float *out
 int navisalt_moe_topk_q8_0_async(Ctx *c, const float *x, const void *g, const void *u, const void *d,
                                  const int32_t *ids, const float *weights, float *tmp, float *out,
                                  int active, int H, int I) {
-    if (!c || !x || !g || !u || !d || !ids || !weights || !tmp || !out || active <= 0 || H <= 0 ||
-        I <= 0 || H % 32 || I % 32)
+    return navisalt_moe_batch_async(c, x, g, u, d, ids, weights, tmp, out, active, H, I, 1);
+}
+int navisalt_moe_batch_async(Ctx *c, const float *x, const void *g, const void *u, const void *d,
+                             const int32_t *ids, const float *weights, float *tmp, float *out,
+                             int active, int H, int I, int batch) {
+    if (batch <= 0 || !c || batch > c->capacity || !x || !g || !u || !d || !ids || !weights || !tmp ||
+        !out || active <= 0 || H <= 0 || I <= 0 || H % 32 || I % 32)
         return -1;
-    gate_up<<<dim3(I / 8, active), 256, 0, c->stream>>>(x, static_cast<const Q8 *>(g),
-                                                        static_cast<const Q8 *>(u), ids, tmp, H, I);
+    gate_up<<<dim3(I / 8, active, batch), 256, 0, c->stream>>>(
+        x, static_cast<const Q8 *>(g), static_cast<const Q8 *>(u), ids, tmp, H, I);
     int err = hipGetLastError();
     if (err)
         return err;
-    reduce_down<<<H / 8, 256, 0, c->stream>>>(static_cast<const Q8 *>(d), ids, weights, tmp, out, active,
-                                              H, I);
+    reduce_down<<<dim3(H / 8, batch), 256, 0, c->stream>>>(static_cast<const Q8 *>(d), ids, weights, tmp,
+                                                           out, active, H, I);
+    return hipGetLastError();
+}
+// The synthetic trace sends every eighth row to overflow. Explicit decode
+// overrides use a single row. Keep unrelated prompt activations on device.
+__global__ void overflow_rows(float *x, float *rows, int h, int stride, bool add) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= h)
+        return;
+    auto &a = x[size_t(blockIdx.y) * stride * h + i];
+    auto &b = rows[size_t(blockIdx.y) * h + i];
+    if (add)
+        a += b;
+    else
+        b = a;
+}
+int navisalt_overflow_rows_async(Ctx *c, float *x, float *rows, int h, int stride, int n, int add) {
+    if (!c || !x || !rows || h <= 0 || stride <= 0 || n <= 0)
+        return -1;
+    overflow_rows<<<dim3((h + 255u) / 256, n), 256, 0, c->stream>>>(x, rows, h, stride, add);
     return hipGetLastError();
 }
