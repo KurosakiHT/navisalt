@@ -394,9 +394,12 @@ int main() try {
             stats.vm_swap_kb || (stats.eviction_readable && stats.amd_evicted_vram_kib) ||
             stats.vram_experts_per_layer < 160)
             return 1;
+        if (stats.hc_dn_ms || stats.qsa_ms || stats.ple_ms || stats.moe_ms || stats.lm_head_ms)
+            throw std::runtime_error("Timing breakdown populated without profiling");
     }
     for (auto mode : {SpecMode::SAM_ONLY, SpecMode::MTP}) {
         cfg.spec_mode = mode;
+        cfg.profile = mode == SpecMode::MTP;
         cfg.seed = 0x123456789ABCDEFULL;
         cfg.top_k = 8;
         cfg.top_p = 0.9f;
@@ -408,6 +411,12 @@ int main() try {
             (stats.eviction_readable && stats.amd_evicted_vram_kib) || !stats.spec_steps ||
             (mode == SpecMode::MTP && !stats.mtp_ms))
             throw std::runtime_error("Speculation parity or memory check failed: " + text);
+        const bool profiled = mode == SpecMode::MTP;
+        if (profiled ? !(stats.hc_dn_ms > 0 && stats.qsa_ms > 0 && stats.ple_ms > 0 && stats.moe_ms > 0 &&
+                         stats.lm_head_ms > 0)
+                     : (stats.hc_dn_ms || stats.qsa_ms || stats.ple_ms || stats.moe_ms ||
+                        stats.lm_head_ms))
+            throw std::runtime_error("Decode timing breakdown does not follow profile switch");
         for (float temp : {1.0f, 0.7f}) {
             RealRunStats first, second;
             std::string first_text, second_text;
