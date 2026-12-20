@@ -1,0 +1,8 @@
+build/
+*.o
+*.so
+.cache/
+*.n100cache
+*.gguf
+*.gguf_file
+*.prof.json

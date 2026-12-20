@@ -1,0 +1,111 @@
+cmake_minimum_required(VERSION 3.20)
+project(navisalt LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+find_package(OpenMP REQUIRED)
+
+set(NAVISALT_MARCH "znver3" CACHE STRING "CPU architecture passed to -march")
+set(NAVISALT_GPU_ARCH "gfx1031" CACHE STRING "AMD GPU offload architecture for ROCm/HIP")
+set(NAVISALT_WARN_FLAGS -Wall -Wextra -Wpedantic)
+set(NAVISALT_CPU_FLAGS -O3 "-march=${NAVISALT_MARCH}" ${NAVISALT_WARN_FLAGS})
+
+find_program(NAVISALT_HIPCC hipcc PATHS /opt/rocm/bin)
+
+# Core static library
+add_library(navisalt_core STATIC
+    src/core/plugin_registry.cpp
+    src/core/hardware_probe.cpp
+    src/core/gguf_reader.cpp
+    src/core/calibrator.cpp
+)
+target_include_directories(navisalt_core PUBLIC include)
+target_compile_options(navisalt_core PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(navisalt_core PUBLIC ${CMAKE_DL_LIBS} pthread)
+
+# Shared backend plugins
+set(NAVISALT_PLUGIN_DIR "${CMAKE_BINARY_DIR}/plugins")
+
+add_library(navisalt_backend_avx2 SHARED
+    plugins/backend_avx2/backend_avx2.cpp
+)
+target_include_directories(navisalt_backend_avx2 PRIVATE include plugins/backend_avx2)
+target_compile_options(navisalt_backend_avx2 PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(navisalt_backend_avx2 PRIVATE OpenMP::OpenMP_CXX)
+set_target_properties(navisalt_backend_avx2 PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${NAVISALT_PLUGIN_DIR}"
+    PREFIX "lib"
+)
+
+add_library(navisalt_backend_rdna2_vk SHARED
+    plugins/backend_rdna2_vk/backend_rdna2_vk.cpp
+)
+target_include_directories(navisalt_backend_rdna2_vk PRIVATE include)
+target_compile_options(navisalt_backend_rdna2_vk PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(navisalt_backend_rdna2_vk PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(navisalt_backend_rdna2_vk PROPERTIES
+    LIBRARY_OUTPUT_DIRECTORY "${NAVISALT_PLUGIN_DIR}"
+    PREFIX "lib"
+)
+
+if(NAVISALT_HIPCC)
+    message(STATUS "Found ROCm hipcc: ${NAVISALT_HIPCC} (GPU arch: ${NAVISALT_GPU_ARCH})")
+    set(NAVISALT_HIP_PLUGIN_SRC "${CMAKE_SOURCE_DIR}/plugins/backend_rdna2_hip/backend_rdna2_hip.hip")
+    set(NAVISALT_HIP_PLUGIN_OUT "${NAVISALT_PLUGIN_DIR}/libnavisalt_backend_rdna2_hip.so")
+    add_custom_command(
+        OUTPUT "${NAVISALT_HIP_PLUGIN_OUT}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${NAVISALT_PLUGIN_DIR}"
+        COMMAND "${NAVISALT_HIPCC}"
+            "--offload-arch=${NAVISALT_GPU_ARCH}"
+            -O3 -fPIC -shared -std=c++20
+            -Wall -Wextra
+            "-I${CMAKE_SOURCE_DIR}/include"
+            -Wl,-rpath,/opt/rocm/lib
+            "${NAVISALT_HIP_PLUGIN_SRC}"
+            -o "${NAVISALT_HIP_PLUGIN_OUT}"
+        DEPENDS "${NAVISALT_HIP_PLUGIN_SRC}" "${CMAKE_SOURCE_DIR}/include/navisalt/plugin_abi.h"
+        COMMENT "Building ROCm/HIP backend plugin libnavisalt_backend_rdna2_hip.so (${NAVISALT_GPU_ARCH})"
+        VERBATIM
+    )
+    add_custom_target(navisalt_backend_rdna2_hip ALL DEPENDS "${NAVISALT_HIP_PLUGIN_OUT}")
+else()
+    message(STATUS "ROCm hipcc not found; skipping libnavisalt_backend_rdna2_hip.so")
+endif()
+
+# CLI executable
+add_executable(navisalt
+    tools/navisalt_cli.cpp
+)
+target_compile_options(navisalt PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(navisalt PRIVATE navisalt_core OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+
+# Tests
+enable_testing()
+
+add_executable(test_plugin_abi tests/test_plugin_abi.cpp)
+target_compile_options(test_plugin_abi PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(test_plugin_abi PRIVATE navisalt_core OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+target_compile_definitions(test_plugin_abi PRIVATE NAVISALT_PLUGIN_DIR="${NAVISALT_PLUGIN_DIR}")
+add_test(NAME test_plugin_abi COMMAND test_plugin_abi)
+
+add_executable(test_gguf_reader tests/test_gguf_reader.cpp)
+target_compile_options(test_gguf_reader PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(test_gguf_reader PRIVATE navisalt_core)
+add_test(NAME test_gguf_reader COMMAND test_gguf_reader)
+
+add_executable(test_rdna2_vk_backend tests/test_rdna2_vk_backend.cpp)
+target_compile_options(test_rdna2_vk_backend PRIVATE ${NAVISALT_CPU_FLAGS})
+target_link_libraries(test_rdna2_vk_backend PRIVATE navisalt_core OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+target_compile_definitions(test_rdna2_vk_backend PRIVATE NAVISALT_PLUGIN_DIR="${NAVISALT_PLUGIN_DIR}")
+add_test(NAME test_rdna2_vk_backend COMMAND test_rdna2_vk_backend)
+
+if(NAVISALT_HIPCC)
+    add_executable(test_rdna2_hip_backend tests/test_rdna2_hip_backend.cpp)
+    target_compile_options(test_rdna2_hip_backend PRIVATE ${NAVISALT_CPU_FLAGS})
+    target_link_libraries(test_rdna2_hip_backend PRIVATE navisalt_core OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+    target_compile_definitions(test_rdna2_hip_backend PRIVATE NAVISALT_PLUGIN_DIR="${NAVISALT_PLUGIN_DIR}")
+    add_dependencies(test_rdna2_hip_backend navisalt_backend_rdna2_hip navisalt_backend_avx2)
+    add_test(NAME test_rdna2_hip_backend COMMAND test_rdna2_hip_backend)
+endif()
