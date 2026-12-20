@@ -2,8 +2,11 @@
 #define NAVISALT_HTTP_SERVER_HPP
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -47,7 +50,8 @@ struct ServerMetrics {
 
 class HttpServer {
 public:
-    HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn);
+    HttpServer(std::string host, int port, std::string model_id, GenerateFn gen_fn,
+               std::string api_key = "", int max_tokens_limit = 2048);
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;
@@ -60,7 +64,9 @@ public:
 
 private:
     void accept_loop();
+    void worker_loop();
     void handle_client(int fd);
+    bool authorized(const std::map<std::string, std::string>& headers) const;
     void handle_request(int fd, const std::string& method, const std::string& path,
                         const std::string& body);
     void send_response(int fd, int status, const char* reason, const char* content_type,
@@ -79,16 +85,24 @@ private:
     void handle_chat_completions(int fd, const std::string& body);
     void handle_messages(int fd, const std::string& body);
 
+    static constexpr size_t kWorkerThreads = 8;
+    static constexpr size_t kMaxPendingConnections = 128;
+
     std::string host_;
     int port_ = 0;
     int bound_port_ = 0;
     std::string model_id_;
     GenerateFn gen_fn_;
+    std::string api_key_;
+    int max_tokens_limit_ = 2048;
 
     std::atomic<bool> running_{false};
     int listen_fd_ = -1;
     std::thread accept_thread_;
     std::vector<std::thread> workers_;
+    std::deque<int> pending_fds_;
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
     std::mutex clients_mutex_;
     std::set<int> client_fds_;
     std::atomic<uint64_t> next_id_{1};

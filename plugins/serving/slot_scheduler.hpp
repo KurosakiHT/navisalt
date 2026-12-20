@@ -13,6 +13,14 @@
 
 namespace navisalt::serving {
 
+enum class AdmitStatus {
+    Admitted,
+    NoFreeSlot,
+    NotFront,
+    NotFound,
+    AllocationFailed,
+};
+
 struct AdmissionRequest {
     uint64_t req_id = 0;
     std::string prompt;
@@ -73,6 +81,16 @@ public:
                 return false;
             }
         }
+        if (kv_pool_) {
+            const int64_t bt = kv_pool_->block_tokens();
+            const int64_t needed = req.prompt_tokens > 0
+                                       ? (static_cast<int64_t>(req.prompt_tokens) + bt - 1) / bt
+                                       : 0;
+            if (needed > kv_pool_->total_blocks()) {
+                ++stats_.total_rejected;
+                return false;
+            }
+        }
         queue_.push_back(req);
         return true;
     }
@@ -99,44 +117,36 @@ public:
     bool admit_next(uint64_t tick, RunningSlot* out_slot) {
         if (!out_slot) return false;
         std::lock_guard<std::mutex> lock(mu_);
-        int free_idx = -1;
-        for (int i = 0; i < max_running_; ++i) {
-            if (!slots_[static_cast<size_t>(i)].busy) {
-                free_idx = i;
-                break;
-            }
-        }
-        if (free_idx < 0 || queue_.empty()) return false;
-
+        if (queue_.empty()) return false;
+        const int free_idx = first_free_slot_locked();
+        if (free_idx < 0) return false;
         const AdmissionRequest req = queue_.front();
+        if (!allocate_prompt_blocks_locked(free_idx, req, tick)) return false;
         queue_.pop_front();
-
-        const int slot_id = free_idx;
-        if (kv_pool_) {
-            int needed_blocks = 0;
-            if (req.prompt_tokens > 0) {
-                const int bt = kv_pool_->block_tokens();
-                needed_blocks = (req.prompt_tokens + bt - 1) / bt;
-            }
-            const int reused = kv_pool_->try_reuse_prefix(req.prefix_hash, slot_id, tick);
-            for (int i = reused; i < needed_blocks; ++i) {
-                if (kv_pool_->allocate_block(slot_id, tick) < 0) break;
-            }
-        }
-
-        RunningSlot& slot = slots_[static_cast<size_t>(slot_id)];
-        slot.slot_id = slot_id;
-        slot.busy = true;
-        slot.req_id = req.req_id;
-        slot.generated_tokens = 0;
-        slot.max_new_tokens = req.max_new_tokens;
-        slot.prompt_tokens = req.prompt_tokens;
-        slot.started_tick = tick;
-        slot.prefix_hash = req.prefix_hash;
-        active_slot_[req.req_id] = slot_id;
-        ++stats_.total_admitted;
-        *out_slot = slot;
+        admit_locked(req, free_idx, tick, out_slot);
         return true;
+    }
+
+    // Admits one specific queued request once it reaches the FIFO front and a
+    // slot/free KV capacity exists. The request stays queued on resource failure.
+    AdmitStatus admit_request(uint64_t req_id, uint64_t tick, RunningSlot* out_slot) {
+        if (!out_slot) return AdmitStatus::NotFound;
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = queue_.begin();
+        for (; it != queue_.end(); ++it) {
+            if (it->req_id == req_id) break;
+        }
+        if (it == queue_.end()) return AdmitStatus::NotFound;
+        if (it != queue_.begin()) return AdmitStatus::NotFront;
+        const int free_idx = first_free_slot_locked();
+        if (free_idx < 0) return AdmitStatus::NoFreeSlot;
+        const AdmissionRequest req = *it;
+        if (!allocate_prompt_blocks_locked(free_idx, req, tick)) {
+            return AdmitStatus::AllocationFailed;
+        }
+        queue_.erase(it);
+        admit_locked(req, free_idx, tick, out_slot);
+        return AdmitStatus::Admitted;
     }
 
     bool complete_slot(int slot_id, uint64_t tick, bool cache_prefix) {
@@ -171,6 +181,47 @@ public:
     }
 
 private:
+    int first_free_slot_locked() const {
+        for (int i = 0; i < max_running_; ++i) {
+            if (!slots_[static_cast<size_t>(i)].busy) return i;
+        }
+        return -1;
+    }
+
+    bool allocate_prompt_blocks_locked(int slot_id, const AdmissionRequest& req, uint64_t tick) {
+        if (!kv_pool_) return true;
+        const int bt = kv_pool_->block_tokens();
+        const int64_t needed64 = req.prompt_tokens > 0
+                                     ? (static_cast<int64_t>(req.prompt_tokens) + bt - 1) / bt
+                                     : 0;
+        if (needed64 > kv_pool_->total_blocks()) return false;
+        const int needed = static_cast<int>(needed64);
+        const int reused = kv_pool_->try_reuse_prefix(req.prefix_hash, slot_id, tick, needed);
+        if (reused < 0 || reused > needed) return false;
+        for (int i = reused; i < needed; ++i) {
+            if (kv_pool_->allocate_block(slot_id, tick) < 0) {
+                kv_pool_->release_slot(slot_id);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void admit_locked(const AdmissionRequest& req, int slot_id, uint64_t tick, RunningSlot* out) {
+        RunningSlot& slot = slots_[static_cast<size_t>(slot_id)];
+        slot.slot_id = slot_id;
+        slot.busy = true;
+        slot.req_id = req.req_id;
+        slot.generated_tokens = 0;
+        slot.max_new_tokens = req.max_new_tokens;
+        slot.prompt_tokens = req.prompt_tokens;
+        slot.started_tick = tick;
+        slot.prefix_hash = req.prefix_hash;
+        active_slot_[req.req_id] = slot_id;
+        ++stats_.total_admitted;
+        *out = slot;
+    }
+
     static void reset_slot_locked(RunningSlot& slot) {
         const int id = slot.slot_id;
         slot = RunningSlot{};

@@ -27,9 +27,109 @@ void put_str(std::vector<uint8_t>& buf, const std::string& s) {
     buf.insert(buf.end(), s.begin(), s.end());
 }
 
+std::string write_temp_gguf(const std::vector<uint8_t>& buf, const char* suffix) {
+    const std::string path =
+        "/tmp/navisalt_test_" + std::to_string(getpid()) + "_" + suffix + ".gguf";
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(buf.data()),
+              static_cast<std::streamsize>(buf.size()));
+    return path;
+}
+
+std::vector<uint8_t> make_alignment_gguf(uint64_t alignment) {
+    std::vector<uint8_t> buf;
+    put_pod<uint32_t>(buf, 0x46554747u);
+    put_pod<uint32_t>(buf, 3u);
+    put_pod<uint64_t>(buf, 1u); // one tensor
+    put_pod<uint64_t>(buf, 1u); // one KV
+    put_str(buf, "general.alignment");
+    put_pod<uint32_t>(buf, 10u); // UINT64
+    put_pod<uint64_t>(buf, alignment);
+    put_str(buf, "t");
+    put_pod<uint32_t>(buf, 1u);
+    put_pod<uint64_t>(buf, 4u);
+    put_pod<uint32_t>(buf, 0u); // F32
+    put_pod<uint64_t>(buf, 0u);
+    while ((buf.size() % 64) != 0) buf.push_back(0);
+    buf.resize(buf.size() + 16u, 0x11u);
+    return buf;
+}
+
+std::vector<uint8_t> make_overflow_gguf(uint64_t dim0, uint64_t dim1, uint64_t offset) {
+    std::vector<uint8_t> buf;
+    put_pod<uint32_t>(buf, 0x46554747u);
+    put_pod<uint32_t>(buf, 3u);
+    put_pod<uint64_t>(buf, 1u);
+    put_pod<uint64_t>(buf, 0u);
+    put_str(buf, "bad");
+    put_pod<uint32_t>(buf, 2u);
+    put_pod<uint64_t>(buf, dim0);
+    put_pod<uint64_t>(buf, dim1);
+    put_pod<uint32_t>(buf, 0u); // F32
+    put_pod<uint64_t>(buf, offset);
+    while ((buf.size() % 32) != 0) buf.push_back(0);
+    buf.resize(buf.size() + 64u, 0x22u);
+    return buf;
+}
+
 } // namespace
 
 int main() {
+    if (navisalt::ggml_tensor_nbytes(static_cast<uint32_t>(navisalt::GgmlType::F32), {4, 2}) != 32) {
+        return fail("valid F32 tensor byte size mismatch");
+    }
+    if (navisalt::ggml_tensor_nbytes(static_cast<uint32_t>(navisalt::GgmlType::F32),
+                                     {UINT64_MAX, 4}) != 0) {
+        return fail("overflowing F32 tensor byte size did not return 0");
+    }
+    if (navisalt::ggml_tensor_nbytes(static_cast<uint32_t>(navisalt::GgmlType::Q4_0),
+                                     {UINT64_MAX, UINT64_MAX}) != 0) {
+        return fail("overflowing Q4_0 tensor byte size did not return 0");
+    }
+
+    {
+        const std::string path = write_temp_gguf(make_alignment_gguf(64), "align64");
+        navisalt::GgufReader valid;
+        std::string err;
+        const bool ok = valid.open(path, &err);
+        const uint64_t align = valid.alignment();
+        valid.close();
+        std::remove(path.c_str());
+        if (!ok || align != 64) {
+            std::fprintf(stderr, "align64 err: %s\n", err.c_str());
+            return fail("valid power-of-two alignment 64 rejected");
+        }
+    }
+    for (const uint64_t bad_align : {uint64_t{0}, uint64_t{3}, uint64_t{1} << 63}) {
+        const std::string path = write_temp_gguf(make_alignment_gguf(bad_align), "badalign");
+        navisalt::GgufReader reader;
+        std::string err;
+        const bool opened = reader.open(path, &err);
+        reader.close();
+        std::remove(path.c_str());
+        if (opened) return fail("invalid alignment was accepted");
+    }
+    {
+        const std::string path = write_temp_gguf(make_overflow_gguf(UINT64_MAX, 4, 0),
+                                                 "ovfbytes");
+        navisalt::GgufReader reader;
+        std::string err;
+        const bool opened = reader.open(path, &err);
+        reader.close();
+        std::remove(path.c_str());
+        if (opened) return fail("overflowing tensor byte size was accepted");
+    }
+    {
+        const std::string path = write_temp_gguf(make_overflow_gguf(4, 1, UINT64_MAX),
+                                                 "ovfoff");
+        navisalt::GgufReader reader;
+        std::string err;
+        const bool opened = reader.open(path, &err);
+        reader.close();
+        std::remove(path.c_str());
+        if (opened) return fail("overflowing tensor data offset was accepted");
+    }
+
     // Build a synthetic GGUF v3 file in /tmp with nested metadata arrays & two tensors.
     std::vector<uint8_t> buf;
     put_pod<uint32_t>(buf, 0x46554747u); // "GGUF"
@@ -121,7 +221,8 @@ int main() {
     if (s.total_tensor_bytes != 512u + 136u) return fail("wrong total_tensor_bytes");
     if (s.expert_tensor_bytes != 136u) return fail("wrong expert_tensor_bytes");
 
-    std::printf("PASS: test_gguf_reader (arch=%s, tensors=%llu, expert_bytes=%llu)\n",
+    std::printf("PASS: test_gguf_reader (arch=%s, tensors=%llu, expert_bytes=%llu, invalid "
+                "alignment/overflow/tensor-offset rejected)\n",
                 s.architecture.c_str(),
                 static_cast<unsigned long long>(s.tensor_count),
                 static_cast<unsigned long long>(s.expert_tensor_bytes));

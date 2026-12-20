@@ -384,9 +384,11 @@ struct Qwen4RealRuntime::Impl {
             }
             int rows = t.is_full_attn ? 9216 : 12288;
             size_t size = bytes(rows, D) + bytes(D, 4096) + a2::kExpertA28lBytes;
-            require(size <= m.cache.file_size() && t.dense_cache_off <= m.cache.file_size() - size,
+            uint64_t dense_extent = 0;
+            const uint8_t* dense_ptr = m.cache.dense_layer_ptr(i, &dense_extent);
+            require(dense_ptr != nullptr && static_cast<uint64_t>(size) <= dense_extent,
                     "Truncated dense cache");
-            l.in = gpu.alloc(size, m.cache.dense_layer_ptr(i));
+            l.in = gpu.alloc(size, dense_ptr);
             l.out = l.in + bytes(rows, D);
             l.moe.shared = l.out + bytes(D, 4096);
             // Match the reference's blockwise F32 router conversion.

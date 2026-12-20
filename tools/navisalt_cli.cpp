@@ -80,7 +80,8 @@ void print_usage() {
               << "  navisalt calibrate [--plugin-dir <dir>] [--model <dir>] [--reserve-mib <N>] [--out <file>]\n"
               << "  navisalt inspect-model <path-to-gguf-or-dir>\n"
               << "  navisalt serve [--host <ip>] [--port <N>] [--model <dir>] [--max-slots <N>] [--max-queue <N>] [--kv-blocks <N>]\n"
-              << "                 [--max-seq <N>] [--reserve-mib <N>] [--threads <N>] [--no-think] [--sieve]\n";
+              << "                 [--max-seq <N>] [--reserve-mib <N>] [--threads <N>] [--no-think] [--sieve]\n"
+              << "                 [--api-key <key>]   (or NAVISALT_API_KEY; required for non-loopback binds)\n";
 }
 
 int cmd_info(const std::string& plugin_dir) {
@@ -249,7 +250,13 @@ int count_tokens(const std::string& text) {
 
 int cmd_serve(const std::string& host, int port, const std::string& model_dir,
               int max_slots, size_t max_queue, const navisalt::serving::KvPoolConfig& kv_cfg,
-              int max_seq, int reserve_mib, int threads, bool no_think, bool use_sieve) {
+              int max_seq, int reserve_mib, int threads, bool no_think, bool use_sieve,
+              const std::string& api_key) {
+    const bool loopback_host = host == "localhost" || host.rfind("127.", 0) == 0;
+    if (!loopback_host && api_key.empty()) {
+        std::cerr << "error: non-loopback --host requires --api-key or NAVISALT_API_KEY\n";
+        return 1;
+    }
     const std::string model_id = model_id_from_dir(model_dir);
     navisalt::serving::Int8KvPool kv_pool(kv_cfg);
     navisalt::serving::SlotScheduler scheduler(max_slots, max_queue, &kv_pool);
@@ -292,22 +299,38 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
     navisalt::GenerateFn gen_fn =
         [&](const navisalt::ChatRequest& req,
             const std::function<bool(const navisalt::GenerationChunk&)>& emit) -> bool {
-        std::lock_guard<std::mutex> lock(serve_mu);
         const int prompt_tokens = count_tokens(req.prompt);
+        const uint64_t prefix_hash = hash_prompt(req.prompt);
+        uint64_t req_id = 0;
+        {
+            std::lock_guard<std::mutex> lock(serve_mu);
+            navisalt::serving::AdmissionRequest admission;
+            admission.req_id = next_req_id++;
+            req_id = admission.req_id;
+            admission.prompt = req.prompt;
+            admission.max_new_tokens = req.max_tokens > 0 ? req.max_tokens : 1;
+            admission.prompt_tokens = prompt_tokens;
+            admission.enqueued_tick = tick++;
+            admission.prefix_hash = prefix_hash;
+            if (!scheduler.submit(admission)) return false;
+        }
 
-        navisalt::serving::AdmissionRequest admission;
-        admission.req_id = next_req_id++;
-        admission.prompt = req.prompt;
-        admission.max_new_tokens = req.max_tokens > 0 ? req.max_tokens : 1;
-        admission.prompt_tokens = prompt_tokens;
-        admission.enqueued_tick = tick++;
-        admission.prefix_hash = hash_prompt(req.prompt);
-
-        if (!scheduler.submit(admission)) return false;
         navisalt::serving::RunningSlot slot;
-        if (!scheduler.admit_next(tick++, &slot)) {
-            scheduler.cancel(admission.req_id);
-            return false;
+        for (;;) {
+            uint64_t admit_tick = 0;
+            {
+                std::lock_guard<std::mutex> lock(serve_mu);
+                admit_tick = tick++;
+            }
+            const navisalt::serving::AdmitStatus status =
+                scheduler.admit_request(req_id, admit_tick, &slot);
+            if (status == navisalt::serving::AdmitStatus::Admitted) break;
+            if (status == navisalt::serving::AdmitStatus::NotFound) return false;
+            if (g_serve_stop.load(std::memory_order_relaxed)) {
+                scheduler.cancel(req_id);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
 
         bool ok = true;
@@ -379,7 +402,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
         return ok;
     };
 
-    navisalt::HttpServer server(host, port, model_id, gen_fn);
+    navisalt::HttpServer server(host, port, model_id, gen_fn, api_key, max_seq);
 
     g_serve_stop.store(false, std::memory_order_relaxed);
     struct sigaction sa {};
@@ -481,6 +504,8 @@ int main(int argc, char** argv) {
         int threads = 6;
         bool no_think = false;
         bool use_sieve = false;
+        std::string api_key;
+        if (const char* env_key = std::getenv("NAVISALT_API_KEY")) api_key = env_key;
         navisalt::serving::KvPoolConfig kv_cfg;
         kv_cfg.total_blocks = 256;
         for (int i = 2; i < argc; ++i) {
@@ -496,11 +521,12 @@ int main(int argc, char** argv) {
             else if (arg == "--max-seq" && i + 1 < argc) max_seq = std::stoi(argv[++i]);
             else if (arg == "--reserve-mib" && i + 1 < argc) reserve_mib = std::stoi(argv[++i]);
             else if (arg == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);
+            else if (arg == "--api-key" && i + 1 < argc) api_key = argv[++i];
             else if (arg == "--no-think") no_think = true;
             else if (arg == "--sieve") use_sieve = true;
         }
         return cmd_serve(host, port, serve_model_dir, max_slots, max_queue, kv_cfg, max_seq,
-                         reserve_mib, threads, no_think, use_sieve);
+                         reserve_mib, threads, no_think, use_sieve, api_key);
     }
     print_usage();
     return 1;

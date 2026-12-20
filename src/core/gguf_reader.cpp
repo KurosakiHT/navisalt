@@ -192,11 +192,60 @@ BlockLayout ggml_block_layout(uint32_t type) {
     return {1, 0};
 }
 
-uint64_t align_up(uint64_t value, uint64_t align) {
-    if (align == 0) {
-        return value;
+bool align_up_checked(uint64_t value, uint64_t align, uint64_t* out) {
+    if (out == nullptr || align == 0 || (align & (align - 1)) != 0) {
+        return false;
     }
-    return (value + align - 1) & ~(align - 1);
+    const uint64_t rem = value % align;
+    if (rem == 0) {
+        *out = value;
+        return true;
+    }
+    const uint64_t delta = align - rem;
+    if (value > UINT64_MAX - delta) {
+        return false;
+    }
+    *out = value + delta;
+    return true;
+}
+
+bool tensor_nbytes_checked(uint32_t type, const std::vector<uint64_t>& dims, uint64_t* out) {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = 0;
+    if (dims.empty()) {
+        return true;
+    }
+    const BlockLayout layout = ggml_block_layout(type);
+    if (layout.block_bytes == 0 || layout.block_elems == 0) {
+        return false;
+    }
+    uint64_t row_count = 1;
+    for (size_t i = 1; i < dims.size(); ++i) {
+        if (dims[i] == 0) {
+            return true;
+        }
+        if (row_count > UINT64_MAX / dims[i]) {
+            return false;
+        }
+        row_count *= dims[i];
+    }
+    const uint64_t row_elems = dims[0];
+    if (row_elems == 0) {
+        return true;
+    }
+    const uint64_t blocks_per_row = row_elems / layout.block_elems +
+                                    (row_elems % layout.block_elems != 0 ? 1 : 0);
+    if (blocks_per_row > UINT64_MAX / layout.block_bytes) {
+        return false;
+    }
+    const uint64_t row_bytes = blocks_per_row * layout.block_bytes;
+    if (row_count > UINT64_MAX / row_bytes) {
+        return false;
+    }
+    *out = row_count * row_bytes;
+    return true;
 }
 
 bool is_expert_tensor_name(const std::string& name) {
@@ -245,20 +294,8 @@ const char* ggml_type_name(uint32_t type) {
 }
 
 uint64_t ggml_tensor_nbytes(uint32_t type, const std::vector<uint64_t>& dims) {
-    if (dims.empty()) {
-        return 0;
-    }
-    const BlockLayout layout = ggml_block_layout(type);
-    if (layout.block_bytes == 0 || layout.block_elems == 0) {
-        return 0;
-    }
-    const uint64_t row_elems = dims[0];
-    uint64_t row_count = 1;
-    for (size_t i = 1; i < dims.size(); ++i) {
-        row_count *= dims[i];
-    }
-    const uint64_t blocks_per_row = (row_elems + layout.block_elems - 1) / layout.block_elems;
-    return row_count * blocks_per_row * layout.block_bytes;
+    uint64_t bytes = 0;
+    return tensor_nbytes_checked(type, dims, &bytes) ? bytes : 0;
 }
 
 GgufReader::~GgufReader() {
@@ -457,8 +494,28 @@ bool GgufReader::open(const std::string& path, std::string* err) {
     }
 
     auto align_it = kv_u64_.find("general.alignment");
-    if (align_it != kv_u64_.end() && align_it->second > 0) {
-        alignment_ = align_it->second;
+    auto align_i_it = kv_i64_.find("general.alignment");
+    const bool align_wrong_type =
+        kv_strings_.find("general.alignment") != kv_strings_.end() ||
+        kv_f64_.find("general.alignment") != kv_f64_.end() ||
+        kv_bool_.find("general.alignment") != kv_bool_.end() ||
+        kv_array_lens_.find("general.alignment") != kv_array_lens_.end();
+    if (align_it != kv_u64_.end() || align_i_it != kv_i64_.end() || align_wrong_type) {
+        uint64_t align_value = 0;
+        if (align_it != kv_u64_.end()) {
+            align_value = align_it->second;
+        } else if (align_i_it != kv_i64_.end() && align_i_it->second > 0) {
+            align_value = static_cast<uint64_t>(align_i_it->second);
+        }
+        if (align_wrong_type || align_value == 0 ||
+            (align_value & (align_value - 1)) != 0) {
+            if (err) {
+                *err = "invalid GGUF general.alignment: " + std::to_string(align_value);
+            }
+            close();
+            return false;
+        }
+        alignment_ = align_value;
     }
 
     tensors_.reserve(static_cast<size_t>(std::min<uint64_t>(tensor_count_, 1u << 20)));
@@ -489,16 +546,48 @@ bool GgufReader::open(const std::string& path, std::string* err) {
             close();
             return false;
         }
-        info.byte_size = ggml_tensor_nbytes(info.ggml_type, info.dims);
+        if (!tensor_nbytes_checked(info.ggml_type, info.dims, &info.byte_size)) {
+            if (err) {
+                *err = "invalid or overflowing GGUF tensor size for " + info.name;
+            }
+            close();
+            return false;
+        }
         tensors_.push_back(std::move(info));
     }
 
-    data_offset_ = align_up(cur.pos, alignment_);
+    if (!align_up_checked(cur.pos, alignment_, &data_offset_)) {
+        if (err) {
+            *err = "invalid GGUF data offset alignment";
+        }
+        close();
+        return false;
+    }
+    for (const GgufTensorInfo& t : tensors_) {
+        if (t.offset > UINT64_MAX - data_offset_) {
+            if (err) {
+                *err = "GGUF tensor offset overflow for " + t.name;
+            }
+            close();
+            return false;
+        }
+        const uint64_t abs_off = data_offset_ + t.offset;
+        if (abs_off > file_size_ || t.byte_size > file_size_ - abs_off) {
+            if (err) {
+                *err = "GGUF tensor extends past end of file: " + t.name;
+            }
+            close();
+            return false;
+        }
+    }
     return true;
 }
 
 const uint8_t* GgufReader::tensor_data(const GgufTensorInfo& t) const {
     if (!data_) {
+        return nullptr;
+    }
+    if (t.offset > UINT64_MAX - data_offset_) {
         return nullptr;
     }
     const uint64_t abs_off = data_offset_ + t.offset;
