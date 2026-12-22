@@ -501,23 +501,24 @@ void test_presence_penalty() {
 }
 
 void test_dry_penalty() {
-    // Repeat shorter than allowed_length (3 < 4) must receive zero penalty.
+    // Repeat shorter than default allowed_length=10 (e.g. a file path) must receive zero penalty.
     {
-        const int32_t seq[] = {1, 2, 3, 9, 1, 2, 3};
+        const int32_t seq[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 99,
+                               1, 2, 3, 4, 5, 6, 7, 8, 9};
         DryPenaltyEntry entries[8];
-        const int n = collect_dry_penalties(seq, 7, entries, 8);
-        expect(n == 0, "DRY ignores matches shorter than allowed_length=4");
+        const int n = collect_dry_penalties(seq, 19, entries, 8);
+        expect(n == 0, "DRY ignores matches shorter than default allowed_length=10");
     }
-    // 9-token verbatim repeat breaks a +15 logit loop.
+    // 15-token verbatim repeat breaks a +15 logit loop.
     {
-        const int32_t seq[] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 99,
-                               10, 11, 12, 13, 14, 15, 16, 17, 18};
+        const int32_t seq[] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 99,
+                               10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24};
         float logits[128]{};
         logits[99] = 15.0f;
         logits[42] = 0.0f;
-        apply_dry_penalty(logits, 128, nullptr, seq, 19);
+        apply_dry_penalty(logits, 128, nullptr, seq, 31);
         expect(logits[99] < logits[42],
-               "DRY exponential penalty breaks +15 logit loop at match length 9");
+               "DRY exponential penalty breaks +15 logit loop at match length 15");
         expect(logits[42] == 0.0f, "DRY leaves non-repeating token untouched");
     }
     // Dedup keeps the maximum penalty when the same next token appears at multiple match lengths.
@@ -526,10 +527,53 @@ void test_dry_penalty() {
                                99, 3, 4, 5, 6, 77,
                                88, 1, 2, 3, 4, 5, 6};
         DryPenaltyEntry entries[8];
-        const int n = collect_dry_penalties(seq, 20, entries, 8);
+        const int n = collect_dry_penalties(seq, 20, entries, 8, 0.8f, 1.75f, 4);
         const float expected = 0.8f * std::pow(1.75f, static_cast<float>(6 - 4 + 1));
         expect(n == 1 && entries[0].token == 77 && std::abs(entries[0].penalty - expected) < 1e-4f,
                "DRY deduplicates by token keeping max penalty");
+    }
+    // Collapse-gated local loop-breaker catches alternating jitter loops over <= 10 unique tokens.
+    {
+        const int32_t seq[60] = {
+            1, 2, 1, 3, 4, 2, 5, 1, 4, 3, 2, 5,
+            5, 1, 3, 2, 4, 5, 2, 1, 5, 3, 4, 1,
+            3, 4, 1, 5, 2, 3, 1, 4, 2, 5, 1, 3,
+            2, 5, 4, 1, 3, 5, 4, 2, 1, 4, 5, 3,
+            4, 3, 5, 2, 1, 4, 3, 5, 2, 1, 4, 2
+        };
+        float logits[128]{};
+        apply_dry_penalty(logits, 128, nullptr, seq, 60);
+        expect(logits[1] <= -10.0f && logits[2] <= -10.0f && logits[3] <= -10.0f &&
+                   logits[4] <= -10.0f && logits[5] <= -10.0f,
+               "local collapse penalty strongly penalizes jitter-looping tokens");
+        expect(logits[42] == 0.0f,
+               "local collapse penalty leaves non-looping token untouched");
+    }
+    // Single-token flooding (>= 16 in last 64 tokens) penalizes only the flooded token.
+    {
+        int32_t seq[64];
+        int32_t next_tok = 10;
+        for (int i = 0; i < 64; ++i) {
+            if (i % 4 == 0 || i == 61 || i == 63) {
+                seq[i] = 7; // 16 + 2 = 18 occurrences
+            } else {
+                seq[i] = next_tok++;
+            }
+        }
+        DryPenaltyEntry entries[8];
+        const int n = collect_dry_penalties(seq, 64, entries, 8);
+        expect(n == 1 && entries[0].token == 7 && entries[0].penalty >= 4.0f,
+               "single-token flood penalty targets only the flooded token");
+    }
+    // Normal diverse 64-token sequence receives zero penalties.
+    {
+        int32_t seq[64];
+        for (int i = 0; i < 64; ++i) {
+            seq[i] = (i % 9 == 0) ? 50 : (100 + i);
+        }
+        DryPenaltyEntry entries[8];
+        const int n = collect_dry_penalties(seq, 64, entries, 8);
+        expect(n == 0, "diverse 64-token sequence receives zero DRY/local penalties");
     }
 }
 

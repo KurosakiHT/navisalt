@@ -30,6 +30,19 @@ struct RealRunStats {
     bool eviction_readable = false;
     std::vector<int32_t> generated_ids;
 };
+struct LiveProgress {
+    int phase = 0; // 0=idle, 1=prefill, 2=decode
+    int prefill_done = 0;
+    int prefill_total = 0;
+    int prefill_cached = 0;
+    int decode_done = 0;
+    int decode_limit = 0;
+    int context_used = 0;
+    int kv_vram_cap = 0;
+    bool kv_spilled = false;
+    int vram_experts = 0;
+    float tok_s = 0.0f;
+};
 class Qwen4RealRuntime {
   public:
     explicit Qwen4RealRuntime(const RealRunConfig &);
@@ -42,6 +55,7 @@ class Qwen4RealRuntime {
                   const std::function<bool(const std::string &)> &on_piece,
                   int no_think_override = -1);
     void update_runtime_config(float top_p, int top_k, float presence_penalty, bool no_think);
+    LiveProgress live_progress() const;
 
   private:
     struct Impl;

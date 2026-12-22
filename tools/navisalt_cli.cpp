@@ -121,7 +121,8 @@ std::string fmt_mib(uint64_t bytes) {
 void print_usage() {
     std::cout << "Usage:\n"
               << "  navisalt                                    (opens TUI when run in a terminal)\n"
-              << "  navisalt tui [--preset <name|file>]         (alias: interface)\n"
+              << "  navisalt tui [--preset <name|file>] [--presets]  (alias: interface)\n"
+              << "  navisalt monitor                                 (alias: attach; re-attach TUI to running server)\n"
               << "  navisalt info [--plugin-dir <dir>]\n"
               << "  navisalt calibrate [--plugin-dir <dir>] [--model <dir>] [--reserve-mib <N>] [--out <file>]\n"
               << "  navisalt inspect-model <path-to-gguf-or-dir>\n"
@@ -659,7 +660,16 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
                     think_buf.clear();
                 } else if (!tool_buf.empty()) {
                     if (in_tool_call) {
-                        emit_split("<tool_call>" + tool_buf, "");
+                        navisalt::ToolCall tc;
+                        if (navisalt::parse_qwen_tool_call(tool_buf, &tc)) {
+                            tc.id = "call_" + std::to_string(req_id) + "_" +
+                                    std::to_string(tool_call_seq++);
+                            if (emit_tool_call(tc)) {
+                                tool_stop = true;
+                            }
+                        } else {
+                            emit_split("<tool_call>" + tool_buf, "");
+                        }
                     } else {
                         emit_split("", tool_buf);
                     }
@@ -744,12 +754,31 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
         live_no_think.store(rc.no_think, std::memory_order_relaxed);
 #ifdef NAVISALT_HAS_QWEN4_REAL
         if (real_runtime) {
-            std::lock_guard<std::mutex> runtime_lock(runtime_mu);
             real_runtime->update_runtime_config(rc.top_p, rc.top_k, rc.presence_penalty,
                                                 rc.no_think);
         }
 #endif
     });
+#ifdef NAVISALT_HAS_QWEN4_REAL
+    if (real_runtime) {
+        server.set_telemetry_callback([&]() -> navisalt::LiveTelemetry {
+            const auto p = real_runtime->live_progress();
+            navisalt::LiveTelemetry t;
+            t.phase = p.phase;
+            t.prefill_done = p.prefill_done;
+            t.prefill_total = p.prefill_total;
+            t.prefill_cached = p.prefill_cached;
+            t.decode_done = p.decode_done;
+            t.decode_limit = p.decode_limit;
+            t.context_used = p.context_used;
+            t.kv_vram_cap = p.kv_vram_cap;
+            t.kv_spilled = p.kv_spilled;
+            t.vram_experts = p.vram_experts;
+            t.live_tok_s = p.tok_s;
+            return t;
+        });
+    }
+#endif
 
     g_serve_stop.store(false, std::memory_order_relaxed);
     struct sigaction sa {};
@@ -782,6 +811,7 @@ int cmd_serve(const std::string& host, int port, const std::string& model_dir,
 
 int cmd_tui(int argc, char** argv) {
     std::string preset_arg;
+    bool show_presets = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--preset") {
@@ -790,9 +820,18 @@ int cmd_tui(int argc, char** argv) {
                 return 1;
             }
             preset_arg = argv[++i];
+        } else if (arg == "--presets") {
+            show_presets = true;
         } else {
             std::cerr << "error: unknown flag for tui: " << arg << "\n";
             return 1;
+        }
+    }
+    if (!show_presets && preset_arg.empty()) {
+        navisalt::RunningServerInfo running;
+        if (navisalt::detect_running_server(&running)) {
+            navisalt::run_navisalt_monitor_attach(running);
+            return 0;
         }
     }
     navisalt::ServePreset preset;
@@ -941,6 +980,15 @@ int main(int argc, char** argv) {
     }
     if (cmd == "tui" || cmd == "interface") {
         return cmd_tui(argc, argv);
+    }
+    if (cmd == "monitor" || cmd == "attach") {
+        navisalt::RunningServerInfo running;
+        if (navisalt::detect_running_server(&running)) {
+            navisalt::run_navisalt_monitor_attach(running);
+            return 0;
+        }
+        std::cerr << "No running navisalt server found (launch one with 'navisalt').\n";
+        return 1;
     }
     if (cmd == "serve") {
         std::string host = "127.0.0.1";

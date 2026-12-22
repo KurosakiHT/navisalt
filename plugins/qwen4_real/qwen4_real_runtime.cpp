@@ -15,6 +15,7 @@
 #include <immintrin.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <random>
 
 extern "C" const NavisaltPluginDesc *navisalt_plugin_register();
@@ -32,7 +33,7 @@ void check(int status) {
     if (status)
         throw std::runtime_error("HIP error " + std::to_string(status));
 }
-static constexpr int kInitialVramKvCap = 32768;
+static constexpr int kInitialVramKvCap = 102400;
 static constexpr int kVramIndexCap = 172032;
 static constexpr int kInitialMtpKvCap = 16384;
 constexpr int D = 2048, H = 4 * D, V = 248320;
@@ -335,6 +336,43 @@ struct Mtp {
         kv_cap = new_cap;
         kv_pinned = true;
     }
+    void reclaim_kv_to_vram(size_t reserve_bytes) {
+        if (!kv_pinned)
+            return;
+        int vram_cap = std::min(max_seq_, kInitialMtpKvCap);
+        int blocks = (vram_cap + 3) / 4;
+        size_t kv_bytes = size_t(vram_cap) * sizeof(NavisaltMtpKV);
+        size_t pooled_bytes = size_t(blocks) * 128 * sizeof(uint16_t);
+        size_t scores_bytes = size_t(blocks) * sizeof(float);
+        size_t total_bytes = kv_bytes + pooled_bytes + scores_bytes;
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || free_b < total_bytes + reserve_bytes)
+            return;
+        void *kv_dev = nullptr, *pooled_dev = nullptr, *scores_dev = nullptr;
+        if (hipMalloc(&kv_dev, kv_bytes) != hipSuccess)
+            return;
+        if (hipMalloc(&pooled_dev, pooled_bytes) != hipSuccess) {
+            (void)hipFree(kv_dev);
+            return;
+        }
+        if (hipMalloc(&scores_dev, scores_bytes) != hipSuccess) {
+            (void)hipFree(pooled_dev);
+            (void)hipFree(kv_dev);
+            return;
+        }
+        check(hipStreamSynchronize(gpu->stream));
+        release_buffer(kv, kv_host, true);
+        release_buffer(pooled, pooled_host, true);
+        release_buffer(scores, scores_host, true);
+        kv = static_cast<NavisaltMtpKV *>(kv_dev);
+        pooled = static_cast<uint16_t *>(pooled_dev);
+        scores = static_cast<float *>(scores_dev);
+        kv_host = nullptr;
+        pooled_host = nullptr;
+        scores_host = nullptr;
+        kv_cap = vram_cap;
+        kv_pinned = false;
+    }
     void finish() {
         auto c = gpu->ctx;
         auto s = gpu->stream;
@@ -358,6 +396,19 @@ struct Mtp {
 } // namespace
 struct Qwen4RealRuntime::Impl {
     RealRunConfig cfg;
+    std::atomic<float> live_top_p{0.95f};
+    std::atomic<int> live_top_k{20};
+    std::atomic<float> live_presence_penalty{0.0f};
+    std::atomic<bool> live_no_think{false};
+    std::atomic<int> prog_phase{0};
+    std::atomic<int> prog_prefill_done{0};
+    std::atomic<int> prog_prefill_total{0};
+    std::atomic<int> prog_prefill_cached{0};
+    std::atomic<int> prog_decode_done{0};
+    std::atomic<int> prog_decode_limit{0};
+    std::atomic<int> prog_context_used{0};
+    std::atomic<bool> prog_kv_spilled{false};
+    std::atomic<float> prog_tok_s{0.0f};
     Qwen4WeightManifest m;
     BpeTokenizer tokenizer;
     Gpu gpu;
@@ -538,6 +589,7 @@ struct Qwen4RealRuntime::Impl {
                 release_buffer(l.cache, l.cache_host, kv_pinned);
                 l.cache = static_cast<A2KV *>(new_cache[i].dev);
                 l.cache_host = new_cache[i].take_host();
+                l.index.kv_is_host = 1;
             }
             kv_cap = new_cap;
             kv_pinned = true;
@@ -581,7 +633,55 @@ struct Qwen4RealRuntime::Impl {
             index_pinned = true;
         }
     }
-    explicit Impl(const RealRunConfig &config) : cfg(config) {
+    void reclaim_kv_to_vram(int keep_prefix_len) {
+        if (!kv_pinned)
+            return;
+        int vram_cap = std::min(cfg.max_seq, kInitialVramKvCap);
+        if (keep_prefix_len > vram_cap)
+            return;
+        int qsa_count = 0;
+        for (int i = 0; i < 40; i++)
+            if (layers[i].cache)
+                qsa_count++;
+        size_t per_layer = size_t(vram_cap) * sizeof(A2KV);
+        size_t total_bytes = size_t(qsa_count) * per_layer;
+        size_t reserve_bytes = size_t(std::max(0, cfg.vram_reserve_mib - 32)) * 1024 * 1024;
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || free_b < total_bytes + reserve_bytes)
+            return;
+        void *new_dev[40]{};
+        for (int i = 0; i < 40; i++) {
+            if (!layers[i].cache)
+                continue;
+            if (hipMalloc(&new_dev[i], per_layer) != hipSuccess) {
+                for (int j = 0; j < i; j++)
+                    if (new_dev[j])
+                        (void)hipFree(new_dev[j]);
+                return;
+            }
+        }
+        if (keep_prefix_len > 0) {
+            size_t cache_bytes = size_t(keep_prefix_len) * sizeof(A2KV);
+            for (int i = 0; i < 40; i++)
+                if (layers[i].cache)
+                    check(hipMemcpyAsync(new_dev[i], layers[i].cache, cache_bytes, hipMemcpyDefault,
+                                         gpu.stream));
+        }
+        check(hipStreamSynchronize(gpu.stream));
+        for (int i = 0; i < 40; i++) {
+            if (!layers[i].cache)
+                continue;
+            release_buffer(layers[i].cache, layers[i].cache_host, true);
+            layers[i].cache = static_cast<A2KV *>(new_dev[i]);
+            layers[i].cache_host = nullptr;
+            layers[i].index.kv_is_host = 0;
+        }
+        kv_cap = vram_cap;
+        kv_pinned = false;
+    }
+    explicit Impl(const RealRunConfig &config)
+        : cfg(config), live_top_p(config.top_p), live_top_k(config.top_k),
+          live_presence_penalty(config.presence_penalty), live_no_think(config.no_think) {
         require(cfg.max_seq > 0 && cfg.threads > 0 && cfg.threads <= 256 && cfg.vram_reserve_mib >= 0 &&
                     std::isfinite(cfg.presence_penalty) && cfg.presence_penalty >= 0.0f &&
                     cfg.presence_penalty <= 2.0f,
@@ -685,7 +785,7 @@ struct Qwen4RealRuntime::Impl {
                                gpu.upload(t.idx_k_norm, 128),          gpu.upload(t.idx_q_norm, 128),
                                static_cast<uint16_t *>(pool_dev),      gpu.alloc<float>(32 * 128),
                                gpu.alloc<float>(B * 512),              shared_index_scores,
-                               gpu.alloc<int>(B * 512),                blocks};
+                               gpu.alloc<int>(B * 512),                blocks, 0};
                 }
                 l.qn = gpu.upload(t.attn_q_norm, 256);
                 l.kn = gpu.upload(t.attn_k_norm, 256);
@@ -1011,7 +1111,7 @@ struct Qwen4RealRuntime::Impl {
             return count;
         };
         auto upload_and_apply_dry = [&](float *d_logits, const int32_t *cur_seq, int cur_len) {
-            if (!cur_seq || cur_len <= 4)
+            if (!cur_seq || cur_len <= 10)
                 return;
             spec::DryPenaltyEntry entries[64];
             const int n_dry = spec::collect_dry_penalties(cur_seq, cur_len, entries, 64);
@@ -1064,7 +1164,7 @@ struct Qwen4RealRuntime::Impl {
                 if (history)
                     spec::apply_presence_penalty(scores.data(), 1024, token_ids.data(), history,
                                                  history_len + i, cfg.presence_penalty);
-                if (seq && seq_len + i > 4)
+                if (seq && seq_len + i > 10)
                     spec::apply_dry_penalty(scores.data(), 1024, token_ids.data(), seq, seq_len + i);
                 auto dist = spec::build_sampling_distribution(scores.data(), 1024, token_ids.data(),
                                                               temp, cfg.top_k, cfg.top_p);
@@ -1091,7 +1191,7 @@ struct Qwen4RealRuntime::Impl {
                     if (history)
                         spec::apply_presence_penalty(scores.data(), V, nullptr, history,
                                                      history_len + i, cfg.presence_penalty);
-                    if (seq && seq_len + i > 4)
+                    if (seq && seq_len + i > 10)
                         spec::apply_dry_penalty(scores.data(), V, nullptr, seq, seq_len + i);
                     auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
                                                                   cfg.top_k, cfg.top_p);
@@ -1116,7 +1216,7 @@ struct Qwen4RealRuntime::Impl {
                     if (history)
                         spec::apply_presence_penalty(scores.data(), V, nullptr, history,
                                                      history_len + i, cfg.presence_penalty);
-                    if (seq && seq_len + i > 4)
+                    if (seq && seq_len + i > 10)
                         spec::apply_dry_penalty(scores.data(), V, nullptr, seq, seq_len + i);
                     auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
                                                                   cfg.top_k, cfg.top_p);
@@ -1163,7 +1263,7 @@ struct Qwen4RealRuntime::Impl {
             return count;
         };
         auto topk_distribution = [&](float *d_logits) {
-            if (seq && seq_len > 4) {
+            if (seq && seq_len > 10) {
                 spec::DryPenaltyEntry entries[64];
                 const int n_dry = spec::collect_dry_penalties(seq, seq_len, entries, 64);
                 if (n_dry > 0) {
@@ -1225,7 +1325,7 @@ struct Qwen4RealRuntime::Impl {
                 if (history)
                     spec::apply_presence_penalty(scores.data(), 1024, token_ids.data(), history,
                                                  history_len, cfg.presence_penalty);
-                if (seq && seq_len > 4)
+                if (seq && seq_len > 10)
                     spec::apply_dry_penalty(scores.data(), 1024, token_ids.data(), seq, seq_len);
                 auto dist = spec::build_sampling_distribution(scores.data(), 1024, token_ids.data(),
                                                               temp, cfg.top_k, cfg.top_p);
@@ -1240,7 +1340,7 @@ struct Qwen4RealRuntime::Impl {
             if (history)
                 spec::apply_presence_penalty(scores.data(), V, nullptr, history, history_len,
                                              cfg.presence_penalty);
-            if (seq && seq_len > 4)
+            if (seq && seq_len > 10)
                 spec::apply_dry_penalty(scores.data(), V, nullptr, seq, seq_len);
             auto dist = spec::build_sampling_distribution(scores.data(), V, nullptr, temp,
                                                           cfg.top_k, cfg.top_p);
@@ -1258,11 +1358,26 @@ Qwen4RealRuntime::Qwen4RealRuntime(const RealRunConfig &cfg) : impl(std::make_un
 Qwen4RealRuntime::~Qwen4RealRuntime() = default;
 void Qwen4RealRuntime::update_runtime_config(float top_p, int top_k, float presence_penalty,
                                               bool no_think) {
-    auto &c = impl->cfg;
-    c.top_p = top_p;
-    c.top_k = top_k;
-    c.presence_penalty = presence_penalty;
-    c.no_think = no_think;
+    impl->live_top_p.store(top_p, std::memory_order_relaxed);
+    impl->live_top_k.store(top_k, std::memory_order_relaxed);
+    impl->live_presence_penalty.store(presence_penalty, std::memory_order_relaxed);
+    impl->live_no_think.store(no_think, std::memory_order_relaxed);
+}
+LiveProgress Qwen4RealRuntime::live_progress() const {
+    const auto &r = *impl;
+    LiveProgress p;
+    p.phase = r.prog_phase.load(std::memory_order_relaxed);
+    p.prefill_done = r.prog_prefill_done.load(std::memory_order_relaxed);
+    p.prefill_total = r.prog_prefill_total.load(std::memory_order_relaxed);
+    p.prefill_cached = r.prog_prefill_cached.load(std::memory_order_relaxed);
+    p.decode_done = r.prog_decode_done.load(std::memory_order_relaxed);
+    p.decode_limit = r.prog_decode_limit.load(std::memory_order_relaxed);
+    p.context_used = r.prog_context_used.load(std::memory_order_relaxed);
+    p.kv_vram_cap = std::min(r.cfg.max_seq, kInitialVramKvCap);
+    p.kv_spilled = r.prog_kv_spilled.load(std::memory_order_relaxed);
+    p.vram_experts = r.resident;
+    p.tok_s = r.prog_tok_s.load(std::memory_order_relaxed);
+    return p;
 }
 void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp, bool raw, std::string *out,
                                 RealRunStats *stats, bool stream) {
@@ -1273,6 +1388,10 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
                                 const std::function<bool(const std::string &)> &on_piece,
                                 int no_think_override) {
     auto &r = *impl;
+    r.cfg.top_p = r.live_top_p.load(std::memory_order_relaxed);
+    r.cfg.top_k = r.live_top_k.load(std::memory_order_relaxed);
+    r.cfg.presence_penalty = r.live_presence_penalty.load(std::memory_order_relaxed);
+    r.cfg.no_think = r.live_no_think.load(std::memory_order_relaxed);
     // Leave no reusable KV on exceptions.
     std::vector<int32_t> previous_kv;
     previous_kv.swap(r.live_kv_tokens);
@@ -1307,12 +1426,30 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         sam.seed_document(tokens.data(), tokens.size());
     if (r.mtp) {
         r.mtp->base = std::max(0, s.prefill_tokens - 64) / 4 * 4;
+        if (r.mtp->kv_pinned)
+            r.mtp->reclaim_kv_to_vram(size_t(std::max(0, r.cfg.vram_reserve_mib - 32)) * 1024 * 1024);
         r.mtp->ensure_kv_capacity(std::min<int>(s.prefill_tokens - r.mtp->base + 64, r.cfg.max_seq), 0);
     }
     s.prefix_cached_tokens = r.restore_prefix(tokens, previous_kv);
-    r.ensure_kv_capacity(std::min<int>(s.prefill_tokens + 16, r.cfg.max_seq),
-                         s.prefix_cached_tokens);
+    const int initial_needed = std::min<int>(s.prefill_tokens + 16, r.cfg.max_seq);
+    const int vram_kv_cap = std::min(r.cfg.max_seq, kInitialVramKvCap);
+    if (r.kv_pinned && initial_needed <= vram_kv_cap)
+        r.reclaim_kv_to_vram(s.prefix_cached_tokens);
+    r.ensure_kv_capacity(initial_needed, s.prefix_cached_tokens);
     const int save_at = (r.mtp ? r.mtp->base : prompt_len - 1) / Impl::B * Impl::B;
+    struct ProgressGuard {
+        std::atomic<int> &phase;
+        ~ProgressGuard() { phase.store(0, std::memory_order_relaxed); }
+    } prog_guard{r.prog_phase};
+    r.prog_phase.store(1, std::memory_order_relaxed);
+    r.prog_prefill_total.store(prompt_len, std::memory_order_relaxed);
+    r.prog_prefill_cached.store(s.prefix_cached_tokens, std::memory_order_relaxed);
+    r.prog_prefill_done.store(s.prefix_cached_tokens, std::memory_order_relaxed);
+    r.prog_decode_done.store(0, std::memory_order_relaxed);
+    r.prog_decode_limit.store(count, std::memory_order_relaxed);
+    r.prog_context_used.store(s.prefix_cached_tokens, std::memory_order_relaxed);
+    r.prog_kv_spilled.store(r.kv_pinned, std::memory_order_relaxed);
+    r.prog_tok_s.store(0.0f, std::memory_order_relaxed);
     int last = 0;
     for (int i = s.prefix_cached_tokens; i < prompt_len;) {
         // Resume on the cold batch boundaries, including the switch to sparse attention at 2048.
@@ -1324,8 +1461,14 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         last = n - 1;
         if (i == save_at)
             r.save_prefix(tokens, i);
+        r.prog_prefill_done.store(i, std::memory_order_relaxed);
+        r.prog_context_used.store(i, std::memory_order_relaxed);
+        r.prog_kv_spilled.store(r.kv_pinned, std::memory_order_relaxed);
+        const double ms_so_far = std::max(1.0, elapsed(start));
+        r.prog_tok_s.store(static_cast<float>(1000.0 * (i - s.prefix_cached_tokens) / ms_so_far),
+                           std::memory_order_relaxed);
     }
-    int next = r.predict(temp, last, false, nullptr, 0, tokens.data(), s.prefill_tokens);
+    int next = r.predict(temp, last, false);
     s.prefill_ms = elapsed(start);
     s.prefill_tok_s = 1000 * s.prefill_tokens / s.prefill_ms;
     if (stats) {
@@ -1347,6 +1490,10 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
     };
     int emitted = 0;
     bool aborted = false;
+    r.prog_phase.store(2, std::memory_order_relaxed);
+    r.prog_prefill_done.store(prompt_len, std::memory_order_relaxed);
+    r.prog_context_used.store(prompt_len, std::memory_order_relaxed);
+    r.prog_kv_spilled.store(r.kv_pinned, std::memory_order_relaxed);
     while (emitted < count && !stop(next)) {
         if (!emit(next)) {
             aborted = true;
@@ -1388,7 +1535,7 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         const int history_len = pos - prompt_len + 1;
         if (temp > 0)
             target_dist = r.predict_distributions(n, temp, r.cfg.profile, history, history_len,
-                                                  tokens.data(), pos + 1);
+                                                  history, history_len);
         else
             target = r.predict_batch(n, temp, r.cfg.profile, history, history_len);
         if (r.cfg.profile)
@@ -1429,6 +1576,12 @@ void Qwen4RealRuntime::generate(const std::string &prompt, int count, float temp
         s.best_tok_s = std::max(s.best_tok_s, 1000 * kept / ms);
         s.decode_ms += ms;
         s.decode_tokens += kept;
+        r.prog_decode_done.store(emitted + accepted, std::memory_order_relaxed);
+        r.prog_context_used.store(static_cast<int>(tokens.size()), std::memory_order_relaxed);
+        r.prog_kv_spilled.store(r.kv_pinned, std::memory_order_relaxed);
+        r.prog_tok_s.store(
+            static_cast<float>(s.decode_ms > 0.0 ? (1000.0 * s.decode_tokens / s.decode_ms) : 0.0),
+            std::memory_order_relaxed);
         for (int j = 0; j < accepted; j++) {
             if (!emit(target[j])) {
                 aborted = true;

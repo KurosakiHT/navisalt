@@ -11,6 +11,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fcntl.h>
 #include <filesystem>
@@ -29,10 +30,99 @@
 #include <vector>
 
 #ifdef NAVISALT_HAS_NCURSES
+#include <langinfo.h>
 #include <ncurses.h>
 #endif
 
 namespace navisalt {
+
+namespace {
+
+std::string running_server_state_path() {
+    return "/tmp/navisalt_running_" + std::to_string(::getuid()) + ".state";
+}
+
+bool is_navisalt_pid_alive(pid_t pid) {
+    if (pid <= 1) return false;
+    if (::kill(pid, 0) != 0 && errno != EPERM) return false;
+    std::ifstream in("/proc/" + std::to_string(pid) + "/cmdline", std::ios::binary);
+    if (!in) return false;
+    std::string cmdline((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return cmdline.find("navisalt") != std::string::npos;
+}
+
+void save_running_server_state(const RunningServerInfo& info) {
+    const std::string path = running_server_state_path();
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    std::ostringstream oss;
+    oss << "pid=" << info.pid << "\n"
+        << "host=" << info.host << "\n"
+        << "port=" << info.port << "\n"
+        << "log_path=" << info.log_path << "\n"
+        << "model=" << info.model << "\n"
+        << "spec=" << info.spec << "\n"
+        << "api_key=" << info.api_key << "\n";
+    const std::string data = oss.str();
+    size_t off = 0;
+    while (off < data.size()) {
+        const ssize_t n = ::write(fd, data.data() + off, data.size() - off);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+        off += static_cast<size_t>(n);
+    }
+    ::close(fd);
+}
+
+void clear_running_server_state(pid_t expected_pid) {
+    const std::string path = running_server_state_path();
+    if (expected_pid > 0) {
+        std::ifstream in(path);
+        if (!in) return;
+        std::string line;
+        pid_t recorded = 0;
+        while (std::getline(in, line)) {
+            if (line.rfind("pid=", 0) == 0) {
+                recorded = static_cast<pid_t>(std::atoi(line.c_str() + 4));
+                break;
+            }
+        }
+        if (recorded > 0 && recorded != expected_pid) return;
+    }
+    ::unlink(path.c_str());
+}
+
+} // namespace
+
+bool detect_running_server(RunningServerInfo* out) {
+    const std::string path = running_server_state_path();
+    std::ifstream in(path);
+    if (!in) return false;
+    RunningServerInfo info;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq);
+        const std::string v = line.substr(eq + 1);
+        if (k == "pid") info.pid = std::atoi(v.c_str());
+        else if (k == "host") info.host = v;
+        else if (k == "port") info.port = std::atoi(v.c_str());
+        else if (k == "log_path") info.log_path = v;
+        else if (k == "model") info.model = v;
+        else if (k == "spec") info.spec = v;
+        else if (k == "api_key") info.api_key = v;
+    }
+    if (!is_navisalt_pid_alive(static_cast<pid_t>(info.pid))) {
+        ::unlink(path.c_str());
+        return false;
+    }
+    if (out) *out = std::move(info);
+    return true;
+}
 
 #ifndef NAVISALT_HAS_NCURSES
 
@@ -51,6 +141,11 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
     (void)preset;
     (void)saved_path;
     (void)api_key;
+    std::cerr << "error: navisalt was built without ncurses support\n";
+}
+
+void run_navisalt_monitor_attach(const RunningServerInfo& info) {
+    (void)info;
     std::cerr << "error: navisalt was built without ncurses support\n";
 }
 
@@ -1840,7 +1935,7 @@ void runtime_settings_modal(int port, const std::string& api_key, LiveCfg& cfg, 
             }
         }
     }
-    ::timeout(500);
+    ::timeout(1000);
 }
 
 int exit_monitor_modal(bool server_alive, bool use_color) {
@@ -1904,43 +1999,147 @@ int exit_monitor_modal(bool server_alive, bool use_color) {
         }
     }
     ::delwin(win);
-    ::timeout(500);
+    ::timeout(1000);
     return chosen;
 }
 
-} // namespace
-
-void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset,
-                          const std::string& saved_path, const std::string& api_key) {
-    const std::string log_path = "/tmp/navisalt_serve_" + std::to_string(::getpid()) + "_" +
-                                 std::to_string(static_cast<long long>(::time(nullptr))) + ".log";
-    const pid_t child_pid = spawn_serve_detached(self_exe, preset, saved_path, api_key, log_path);
-    if (child_pid < 0) {
-        std::cerr << "error: failed to spawn navisalt serve process\n";
-        return;
+std::string fmt_k(int n) {
+    if (n >= 1000) {
+        std::ostringstream oss;
+        oss.imbue(std::locale::classic());
+        oss << std::fixed << std::setprecision(1) << (static_cast<double>(n) / 1000.0) << "k";
+        return oss.str();
     }
+    return std::to_string(n);
+}
 
+bool read_sys_ram_mib(uint64_t* used_mib, uint64_t* total_mib) {
+    std::ifstream in("/proc/meminfo");
+    if (!in) return false;
+    uint64_t mem_total_kb = 0;
+    uint64_t mem_avail_kb = 0;
+    std::string key;
+    uint64_t val = 0;
+    std::string unit;
+    while (in >> key >> val) {
+        if (key == "MemTotal:") mem_total_kb = val;
+        else if (key == "MemAvailable:") mem_avail_kb = val;
+        std::string rest;
+        std::getline(in, rest);
+    }
+    if (mem_total_kb == 0) return false;
+    const uint64_t used_kb = mem_total_kb > mem_avail_kb ? (mem_total_kb - mem_avail_kb) : 0;
+    if (used_mib) *used_mib = used_kb / 1024ull;
+    if (total_mib) *total_mib = mem_total_kb / 1024ull;
+    return true;
+}
+
+bool tui_utf8_blocks() {
+    const char* cs = ::nl_langinfo(CODESET);
+    return cs && (std::strcmp(cs, "UTF-8") == 0 || std::strcmp(cs, "utf8") == 0);
+}
+
+void draw_dual_bar_row(int y, int cols, const char* label, double seg1_frac, double total_frac,
+                       const std::string& detail, bool use_color, int seg1_pair, int seg2_pair) {
+    if (cols < 20) return;
+    if (seg1_frac < 0.0) seg1_frac = 0.0;
+    if (seg1_frac > 1.0) seg1_frac = 1.0;
+    if (total_frac < seg1_frac) total_frac = seg1_frac;
+    if (total_frac > 1.0) total_frac = 1.0;
+    const bool utf8 = tui_utf8_blocks();
+    const char* fill = utf8 ? "\xe2\x96\x88" : "#";
+    const char* empty = utf8 ? "\xe2\x96\x91" : "-";
+    const int bar_w = std::clamp(cols / 4, 12, 26);
+    const int total_filled =
+        std::clamp(static_cast<int>(std::llround(total_frac * bar_w)), 0, bar_w);
+    const int seg1_filled =
+        std::clamp(static_cast<int>(std::llround(seg1_frac * bar_w)), 0, total_filled);
+    const int pct = std::clamp(static_cast<int>(std::llround(total_frac * 100.0)), 0, 100);
+    if (utf8) {
+        ::mvprintw(y, 2, "%-9s ", label);
+    } else {
+        ::mvprintw(y, 2, "%-9s [", label);
+    }
+    int x = utf8 ? 12 : 13;
+    if (seg1_filled > 0) {
+        if (use_color && seg1_pair > 0) ::attron(COLOR_PAIR(seg1_pair) | A_BOLD);
+        for (int i = 0; i < seg1_filled; ++i) mvaddstr(y, x++, fill);
+        if (use_color && seg1_pair > 0) ::attroff(COLOR_PAIR(seg1_pair) | A_BOLD);
+    }
+    if (total_filled > seg1_filled) {
+        if (use_color && seg2_pair > 0) ::attron(COLOR_PAIR(seg2_pair));
+        for (int i = seg1_filled; i < total_filled; ++i) mvaddstr(y, x++, fill);
+        if (use_color && seg2_pair > 0) ::attroff(COLOR_PAIR(seg2_pair));
+    }
+    for (int i = total_filled; i < bar_w; ++i) {
+        mvaddstr(y, x++, empty);
+    }
+    char pbuf[16];
+    std::snprintf(pbuf, sizeof(pbuf), utf8 ? " %3d%%  " : "] %3d%%  ", pct);
+    mvaddstr(y, x, pbuf);
+    x += static_cast<int>(std::strlen(pbuf));
+    if (x < cols - 1) {
+        mvaddstr(y, x, clip_text(detail, cols - 1 - x).c_str());
+    }
+}
+
+void draw_bar_row(int y, int cols, const char* label, double frac, const std::string& detail,
+                  bool use_color, int fill_color_pair) {
+    if (cols < 20) return;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    const bool utf8 = tui_utf8_blocks();
+    const char* fill = utf8 ? "\xe2\x96\x88" : "#";
+    const char* empty = utf8 ? "\xe2\x96\x91" : "-";
+    const int bar_w = std::clamp(cols / 4, 12, 26);
+    const int filled = std::clamp(static_cast<int>(std::llround(frac * bar_w)), 0, bar_w);
+    const int pct = std::clamp(static_cast<int>(std::llround(frac * 100.0)), 0, 100);
+    if (utf8) {
+        ::mvprintw(y, 2, "%-9s ", label);
+    } else {
+        ::mvprintw(y, 2, "%-9s [", label);
+    }
+    int x = utf8 ? 12 : 13;
+    if (use_color && fill_color_pair > 0) ::attron(COLOR_PAIR(fill_color_pair));
+    for (int i = 0; i < filled; ++i) {
+        mvaddstr(y, x++, fill);
+    }
+    if (use_color && fill_color_pair > 0) ::attroff(COLOR_PAIR(fill_color_pair));
+    for (int i = filled; i < bar_w; ++i) {
+        mvaddstr(y, x++, empty);
+    }
+    char pbuf[16];
+    std::snprintf(pbuf, sizeof(pbuf), utf8 ? " %3d%%  " : "] %3d%%  ", pct);
+    mvaddstr(y, x, pbuf);
+    x += static_cast<int>(std::strlen(pbuf));
+    if (x < cols - 1) {
+        mvaddstr(y, x, clip_text(detail, cols - 1 - x).c_str());
+    }
+}
+
+void run_monitor_loop(pid_t child_pid, bool attached, const std::string& host, int initial_port,
+                      const std::string& log_path, const std::string& initial_model,
+                      const std::string& spec, const std::string& api_key, LiveCfg live_cfg) {
     const HardwareInfo hw = probe_hardware();
-    int bound_port = preset.port;
+    int bound_port = initial_port;
     bool child_alive = true;
     int child_exit_code = 0;
     bool keep_running = false;
 
-    LiveCfg live_cfg;
-    live_cfg.temp = preset.temp;
-    live_cfg.top_p = preset.top_p;
-    live_cfg.top_k = preset.top_k;
-    live_cfg.presence_penalty = preset.presence_penalty;
-    live_cfg.max_tokens = preset.max_tokens;
-    live_cfg.max_seq = preset.max_seq;
-    live_cfg.no_think = preset.no_think;
-
-    std::string model_name = preset.model.empty() ? "(placeholder)" : preset.model;
-    std::string rss_str = "-", swap_str = "-", evict_str = "-";
-    std::string active_conns = "-", req_ok = "0", req_total = "0", req_err = "0";
+    std::string model_name = initial_model.empty() ? "(placeholder)" : initial_model;
+    std::string swap_str = "0 kB", evict_str = "0 KiB";
+    uint64_t rss_mib = 0;
+    const uint64_t ram_total_mib = hw.cpu.ram_total_kb / 1024ull;
+    uint64_t vram_used_mib = 0, vram_total_mib = 0;
+    int phase = 0, prefill_done = 0, prefill_total = 0, prefill_cached = 0;
+    int decode_done = 0, decode_limit = 0, context_used = 0, kv_vram_cap = 102400;
+    int vram_experts = 0;
+    bool kv_spilled = false;
+    float live_tok_s = 0.0f;
+    std::string active_conns = "-", req_api = "0", req_err = "0";
     std::string prompt_tok = "0", comp_tok = "0";
     bool server_online = false;
-    std::string status = "Starting server...";
+    std::string status = attached ? "Attached to running server" : "Starting server...";
     bool status_err = false;
     int btn_sel = 0; // 0=Logs, 1=Runtime Settings, 2=Exit
 
@@ -1951,26 +2150,41 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
                       << "\n";
             return;
         }
-        ::timeout(500);
+        ::timeout(1000);
 
         for (;;) {
             if (child_alive) {
-                int st = 0;
-                const pid_t w = ::waitpid(child_pid, &st, WNOHANG);
-                if (w == child_pid) {
+                if (!attached) {
+                    int st = 0;
+                    const pid_t w = ::waitpid(child_pid, &st, WNOHANG);
+                    if (w == child_pid) {
+                        child_alive = false;
+                        server_online = false;
+                        child_exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                        clear_running_server_state(child_pid);
+                        status = "Server exited (code " + std::to_string(child_exit_code) +
+                                 ") — press [ View Logs ] for details";
+                        status_err = (child_exit_code != 0);
+                    }
+                } else if (!is_navisalt_pid_alive(child_pid)) {
                     child_alive = false;
                     server_online = false;
-                    child_exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-                    status = "Server exited (code " + std::to_string(child_exit_code) +
-                             ") — press [ View Logs ] for details";
-                    status_err = (child_exit_code != 0);
+                    child_exit_code = -1;
+                    clear_running_server_state(child_pid);
+                    status = "Server exited — press [ View Logs ] for details";
+                    status_err = true;
                 }
             }
 
             const std::vector<std::string> log_lines = read_log_lines(log_path);
             if (bound_port == 0) {
                 const int parsed = parse_port_from_log(log_lines);
-                if (parsed > 0) bound_port = parsed;
+                if (parsed > 0) {
+                    bound_port = parsed;
+                    RunningServerInfo st_info{static_cast<int>(child_pid), host, bound_port,
+                                              log_path, model_name, spec, api_key};
+                    save_running_server_state(st_info);
+                }
             }
 
             if (child_alive && bound_port > 0) {
@@ -1983,12 +2197,39 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
                     if (!m.empty()) model_name = m;
                     const std::string rss = json_raw_field(hbody, "vm_rss_kb");
                     if (!rss.empty()) {
-                        rss_str = std::to_string(std::strtoull(rss.c_str(), nullptr, 10) / 1024ull) + " MiB";
+                        rss_mib = std::strtoull(rss.c_str(), nullptr, 10) / 1024ull;
                     }
                     const std::string sw = json_raw_field(hbody, "vm_swap_kb");
                     if (!sw.empty()) swap_str = sw + " kB";
                     const std::string ev = json_raw_field(hbody, "amd_evicted_vram_kib");
                     if (!ev.empty()) evict_str = ev + " KiB";
+                    const std::string vu = json_raw_field(hbody, "vram_used_mib");
+                    if (!vu.empty()) vram_used_mib = std::strtoull(vu.c_str(), nullptr, 10);
+                    const std::string vt = json_raw_field(hbody, "vram_total_mib");
+                    if (!vt.empty()) vram_total_mib = std::strtoull(vt.c_str(), nullptr, 10);
+                    const std::string ph = json_raw_field(hbody, "phase");
+                    if (!ph.empty()) phase = std::atoi(ph.c_str());
+                    const std::string pd = json_raw_field(hbody, "prefill_done");
+                    if (!pd.empty()) prefill_done = std::atoi(pd.c_str());
+                    const std::string pt = json_raw_field(hbody, "prefill_total");
+                    if (!pt.empty()) prefill_total = std::atoi(pt.c_str());
+                    const std::string pc = json_raw_field(hbody, "prefill_cached");
+                    if (!pc.empty()) prefill_cached = std::atoi(pc.c_str());
+                    const std::string dd = json_raw_field(hbody, "decode_done");
+                    if (!dd.empty()) decode_done = std::atoi(dd.c_str());
+                    const std::string dl = json_raw_field(hbody, "decode_limit");
+                    if (!dl.empty()) decode_limit = std::atoi(dl.c_str());
+                    const std::string cu = json_raw_field(hbody, "context_used");
+                    if (!cu.empty()) context_used = std::atoi(cu.c_str());
+                    const std::string kc = json_raw_field(hbody, "kv_vram_cap");
+                    if (!kc.empty()) kv_vram_cap = std::atoi(kc.c_str());
+                    const std::string ks = json_raw_field(hbody, "kv_spilled");
+                    if (ks == "true") kv_spilled = true;
+                    else if (ks == "false") kv_spilled = false;
+                    const std::string ve = json_raw_field(hbody, "vram_experts");
+                    if (!ve.empty()) vram_experts = std::atoi(ve.c_str());
+                    const std::string lt = json_raw_field(hbody, "live_tok_s");
+                    if (!lt.empty()) parse_float_range(lt, 0.0f, true, 1e7f, live_tok_s);
                     const std::string dt = json_raw_field(hbody, "default_temp");
                     if (!dt.empty()) parse_float_range(dt, 0.0f, true, 2.0f, live_cfg.temp);
                     const std::string tp = json_raw_field(hbody, "top_p");
@@ -2009,9 +2250,14 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
                     std::string mbody;
                     if (http_loopback_req(bound_port, "GET", "/metrics", api_key, "", mst, mbody) &&
                         mst == 200) {
-                        active_conns = prom_metric(mbody, "navisalt_active_connections");
-                        req_total = prom_metric(mbody, "navisalt_requests_total");
-                        req_ok = prom_metric(mbody, "navisalt_requests_ok_total");
+                        const long long raw_active = std::strtoll(
+                            prom_metric(mbody, "navisalt_active_connections").c_str(), nullptr, 10);
+                        active_conns = std::to_string(std::max(0LL, raw_active - 1));
+                        const unsigned long long oa = std::strtoull(
+                            prom_metric(mbody, "navisalt_openai_requests_total").c_str(), nullptr, 10);
+                        const unsigned long long an = std::strtoull(
+                            prom_metric(mbody, "navisalt_anthropic_requests_total").c_str(), nullptr, 10);
+                        req_api = std::to_string(oa + an);
                         req_err = prom_metric(mbody, "navisalt_requests_error_total");
                         prompt_tok = prom_metric(mbody, "navisalt_prompt_tokens_total");
                         comp_tok = prom_metric(mbody, "navisalt_completion_tokens_total");
@@ -2033,7 +2279,8 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
 
             int y = 3;
             const std::string state_txt = !child_alive
-                ? ("EXITED (code " + std::to_string(child_exit_code) + ")")
+                ? (child_exit_code >= 0 ? ("EXITED (code " + std::to_string(child_exit_code) + ")")
+                                        : "EXITED")
                 : (server_online ? ("ONLINE (PID " + std::to_string(child_pid) + ")")
                                  : ("LOADING MODEL... (PID " + std::to_string(child_pid) + ")"));
             if (session.use_color) {
@@ -2048,16 +2295,91 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
                           A_BOLD);
             }
             const std::string url = bound_port > 0
-                ? ("http://" + preset.host + ":" + std::to_string(bound_port) + "/")
+                ? ("http://" + host + ":" + std::to_string(bound_port) + "/")
                 : "(binding...)";
             ::mvprintw(y++, 2, "WebUI:    %s", clip_text(url, cols - 14).c_str());
             ::mvprintw(y++, 2, "Model:    %s  (spec=%s, max_seq=%d)",
                        clip_text(model_name, std::max(8, cols - 40)).c_str(),
-                       preset.spec.c_str(), live_cfg.max_seq);
-            ::mvprintw(y++, 2, "Memory:   RSS=%s   Swap=%s   Evicted=%s",
-                       rss_str.c_str(), swap_str.c_str(), evict_str.c_str());
-            ::mvprintw(y++, 2, "Traffic:  active=%s   req=%s (ok=%s, err=%s)   tok_in=%s   tok_out=%s",
-                       active_conns.c_str(), req_total.c_str(), req_ok.c_str(), req_err.c_str(),
+                       spec.c_str(), live_cfg.max_seq);
+
+            // Live progress bars
+            if (phase == 1) {
+                const double frac = prefill_total > 0
+                                        ? static_cast<double>(prefill_done) / prefill_total
+                                        : 0.0;
+                std::ostringstream ds;
+                ds.imbue(std::locale::classic());
+                ds << fmt_k(prefill_done) << "/" << fmt_k(prefill_total);
+                if (prefill_cached > 0) ds << " (hit " << fmt_k(prefill_cached) << ")";
+                ds << "  " << std::fixed << std::setprecision(1) << live_tok_s << " tok/s";
+                draw_bar_row(y++, cols, "Prefill", frac, ds.str(), session.use_color, kColorHeader);
+            } else if (phase == 2) {
+                const double frac = decode_limit > 0
+                                        ? static_cast<double>(decode_done) / decode_limit
+                                        : 0.0;
+                std::ostringstream ds;
+                ds.imbue(std::locale::classic());
+                ds << decode_done << "/" << decode_limit << " tok  "
+                   << std::fixed << std::setprecision(1) << live_tok_s << " tok/s";
+                draw_bar_row(y++, cols, "Decode", frac, ds.str(), session.use_color, kColorStatusOk);
+            } else {
+                ::mvprintw(y++, 2, "Activity: IDLE");
+            }
+            {
+                const double cfrac = live_cfg.max_seq > 0
+                                         ? static_cast<double>(context_used) / live_cfg.max_seq
+                                         : 0.0;
+                std::string cdet = fmt_k(context_used) + "/" + fmt_k(live_cfg.max_seq);
+                if (kv_spilled) cdet += " [HOST SPILL >" + fmt_k(kv_vram_cap) + "]";
+                else cdet += " [VRAM]";
+                draw_bar_row(y++, cols, "Context", cfrac, cdet, session.use_color,
+                             kv_spilled ? kColorHint : kColorStatusOk);
+            }
+            if (vram_experts > 0) {
+                const double efrac = static_cast<double>(vram_experts) / 256.0;
+                draw_bar_row(y++, cols, "Experts", efrac,
+                             std::to_string(vram_experts) + "/256 VRAM", session.use_color,
+                             vram_experts >= 180 ? kColorStatusOk : kColorHint);
+            }
+            if (vram_total_mib > 0) {
+                const double vfrac = static_cast<double>(vram_used_mib) / vram_total_mib;
+                std::ostringstream vs;
+                vs.imbue(std::locale::classic());
+                vs << std::fixed << std::setprecision(1)
+                   << (static_cast<double>(vram_used_mib) / 1024.0) << "/"
+                   << (static_cast<double>(vram_total_mib) / 1024.0)
+                   << " GiB  evict=" << evict_str;
+                draw_bar_row(y++, cols, "VRAM", vfrac, vs.str(), session.use_color,
+                             vfrac > 0.96 ? kColorStatusErr
+                                          : (vfrac > 0.90 ? kColorHint : kColorStatusOk));
+            }
+            {
+                uint64_t sys_ram_used_mib = rss_mib;
+                uint64_t sys_ram_total_mib = ram_total_mib;
+                read_sys_ram_mib(&sys_ram_used_mib, &sys_ram_total_mib);
+                if (sys_ram_total_mib > 0) {
+                    const uint64_t display_used_mib = std::max(sys_ram_used_mib, rss_mib);
+                    const double srv_frac =
+                        static_cast<double>(rss_mib) / static_cast<double>(sys_ram_total_mib);
+                    const double tot_frac =
+                        static_cast<double>(display_used_mib) / static_cast<double>(sys_ram_total_mib);
+                    std::ostringstream rs;
+                    rs.imbue(std::locale::classic());
+                    rs << std::fixed << std::setprecision(1)
+                       << (static_cast<double>(display_used_mib) / 1024.0) << "/"
+                       << (static_cast<double>(sys_ram_total_mib) / 1024.0)
+                       << " GiB (srv " << (static_cast<double>(rss_mib) / 1024.0)
+                       << ")  swap=" << swap_str;
+                    const int other_pair =
+                        tot_frac > 0.95 ? kColorStatusErr
+                                        : (tot_frac > 0.85 ? kColorHint : kColorStatusOk);
+                    draw_dual_bar_row(y++, cols, "RAM", srv_frac, tot_frac, rs.str(),
+                                      session.use_color, kColorHeader, other_pair);
+                }
+            }
+
+            ::mvprintw(y++, 2, "Traffic:  active=%s   api_req=%s (err=%s)   tok_in=%s   tok_out=%s",
+                       active_conns.c_str(), req_api.c_str(), req_err.c_str(),
                        prompt_tok.c_str(), comp_tok.c_str());
             ::mvprintw(y++, 2, "Runtime:  temp=%s   top_p=%s   top_k=%d   pres=%s   max_tok=%d   think=%s",
                        fmt_float2(live_cfg.temp).c_str(), fmt_float2(live_cfg.top_p).c_str(),
@@ -2120,6 +2442,7 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
             }
 
             ::refresh();
+            ::timeout(phase == 0 ? 1000 : 500);
 
             const int ch = ::getch();
             if (ch == ERR || ch == KEY_RESIZE) continue;
@@ -2129,6 +2452,7 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
                 btn_sel = (btn_sel + 1) % 3;
             } else if (ch == 'l') {
                 view_logs_modal(log_path, session.use_color);
+                ::timeout(1000);
             } else if (ch == 's') {
                 runtime_settings_modal(bound_port, api_key, live_cfg, session.use_color,
                                        status, status_err);
@@ -2145,6 +2469,7 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
             } else if (ch == '\n' || ch == '\r' || ch == KEY_ENTER || ch == ' ') {
                 if (btn_sel == 0) {
                     view_logs_modal(log_path, session.use_color);
+                    ::timeout(1000);
                 } else if (btn_sel == 1) {
                     runtime_settings_modal(bound_port, api_key, live_cfg, session.use_color,
                                            status, status_err);
@@ -2168,8 +2493,13 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
         ::kill(child_pid, SIGTERM);
         bool exited = false;
         for (int i = 0; i < 60; ++i) {
-            int st = 0;
-            if (::waitpid(child_pid, &st, WNOHANG) == child_pid) {
+            if (!attached) {
+                int st = 0;
+                if (::waitpid(child_pid, &st, WNOHANG) == child_pid) {
+                    exited = true;
+                    break;
+                }
+            } else if (!is_navisalt_pid_alive(child_pid)) {
                 exited = true;
                 break;
             }
@@ -2177,18 +2507,57 @@ void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset
         }
         if (!exited) {
             ::kill(child_pid, SIGKILL);
-            int st = 0;
-            ::waitpid(child_pid, &st, 0);
+            if (!attached) {
+                int st = 0;
+                ::waitpid(child_pid, &st, 0);
+            }
         }
+        clear_running_server_state(child_pid);
         std::cout << "navisalt server stopped (PID " << child_pid << "). Log: " << log_path << "\n";
     } else if (keep_running && child_alive) {
         std::cout << "navisalt server still running in background (PID " << child_pid << ")\n";
         if (bound_port > 0) {
-            std::cout << "  WebUI: http://" << preset.host << ":" << bound_port << "/\n";
+            std::cout << "  WebUI:     http://" << host << ":" << bound_port << "/\n";
         }
-        std::cout << "  Log:   " << log_path << "\n"
-                  << "  Stop:  kill " << child_pid << "\n";
+        std::cout << "  Log:       " << log_path << "\n"
+                  << "  Re-attach: navisalt monitor\n"
+                  << "  Stop:      kill " << child_pid << "\n";
     }
+}
+
+} // namespace
+
+void run_navisalt_monitor(const std::string& self_exe, const ServePreset& preset,
+                          const std::string& saved_path, const std::string& api_key) {
+    const std::string log_path = "/tmp/navisalt_serve_" + std::to_string(::getpid()) + "_" +
+                                 std::to_string(static_cast<long long>(::time(nullptr))) + ".log";
+    const pid_t child_pid = spawn_serve_detached(self_exe, preset, saved_path, api_key, log_path);
+    if (child_pid < 0) {
+        std::cerr << "error: failed to spawn navisalt serve process\n";
+        return;
+    }
+
+    RunningServerInfo st_info{static_cast<int>(child_pid), preset.host, preset.port,
+                              log_path, preset.model, preset.spec, api_key};
+    save_running_server_state(st_info);
+
+    LiveCfg live_cfg;
+    live_cfg.temp = preset.temp;
+    live_cfg.top_p = preset.top_p;
+    live_cfg.top_k = preset.top_k;
+    live_cfg.presence_penalty = preset.presence_penalty;
+    live_cfg.max_tokens = preset.max_tokens;
+    live_cfg.max_seq = preset.max_seq;
+    live_cfg.no_think = preset.no_think;
+
+    run_monitor_loop(child_pid, false, preset.host, preset.port, log_path,
+                     preset.model, preset.spec, api_key, live_cfg);
+}
+
+void run_navisalt_monitor_attach(const RunningServerInfo& info) {
+    LiveCfg live_cfg;
+    run_monitor_loop(static_cast<pid_t>(info.pid), true, info.host, info.port,
+                     info.log_path, info.model, info.spec, info.api_key, live_cfg);
 }
 
 #endif // NAVISALT_HAS_NCURSES

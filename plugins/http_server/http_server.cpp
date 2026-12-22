@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -608,7 +610,7 @@ std::string format_qwen_chatml(const ChatRequest& req, bool enable_think,
             "Reminder:\n"
             "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
             "- Required parameters MUST be specified\n"
-            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- When calling a tool, emit <tool_call> immediately after </think> with NO preceding prose, summary, or narration (never write \"Reading/Writing ... now.\" without emitting <tool_call>)\n"
             "- STOP immediately after </tool_call> and wait for <tool_response>. NEVER invent or write <tool_response> or <tool_results> yourself.\n"
             "</IMPORTANT>";
     }
@@ -904,6 +906,11 @@ HttpServer::HttpServer(std::string host, int port, std::string model_id, Generat
 void HttpServer::set_runtime_config_callback(RuntimeConfigFn fn) {
     std::lock_guard<std::mutex> lock(cfg_mutex_);
     runtime_cfg_fn_ = std::move(fn);
+}
+
+void HttpServer::set_telemetry_callback(TelemetryFn fn) {
+    std::lock_guard<std::mutex> lock(cfg_mutex_);
+    telemetry_fn_ = std::move(fn);
 }
 
 HttpServer::~HttpServer() {
@@ -1374,9 +1381,26 @@ void HttpServer::handle_health(int fd) {
     const ProcessMemStats mem = probe_process_mem();
     uint64_t evicted_kib = 0;
     if (!read_amd_evicted_vram_kib(&evicted_kib)) evicted_kib = 0;
+    uint64_t vram_used_mib = 0;
+    uint64_t vram_total_mib = 0;
+    {
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator("/sys/class/drm", ec)) {
+            const auto dev = entry.path() / "device";
+            uint64_t u = 0, t = 0;
+            std::ifstream fu(dev / "mem_info_vram_used");
+            std::ifstream ft(dev / "mem_info_vram_total");
+            if ((fu >> u) && (ft >> t) && t > 0) {
+                vram_used_mib = u / (1024ull * 1024ull);
+                vram_total_mib = t / (1024ull * 1024ull);
+                break;
+            }
+        }
+    }
     float d_temp = 0.0f, d_top_p = 0.95f, d_pres = 0.0f;
     int d_top_k = 20, d_max_tok = 256;
     bool d_no_think = false;
+    TelemetryFn tf;
     {
         std::lock_guard<std::mutex> lock(cfg_mutex_);
         d_temp = default_temp_;
@@ -1385,14 +1409,27 @@ void HttpServer::handle_health(int fd) {
         d_pres = default_presence_penalty_;
         d_max_tok = default_max_tokens_;
         d_no_think = default_no_think_;
+        tf = telemetry_fn_;
     }
-    char tbuf[224];
+    LiveTelemetry lt;
+    if (tf) lt = tf();
+    char tbuf[512];
     std::snprintf(tbuf, sizeof(tbuf),
                   ",\"default_temp\":%.2f,\"top_p\":%.2f,\"top_k\":%d,\"presence_penalty\":%.2f,"
-                  "\"max_seq\":%d,\"max_tokens\":%d,\"no_think\":%s",
+                  "\"max_seq\":%d,\"max_tokens\":%d,\"no_think\":%s"
+                  ",\"phase\":%d,\"prefill_done\":%d,\"prefill_total\":%d,\"prefill_cached\":%d"
+                  ",\"decode_done\":%d,\"decode_limit\":%d,\"context_used\":%d"
+                  ",\"kv_vram_cap\":%d,\"kv_spilled\":%s,\"vram_experts\":%d,\"live_tok_s\":%.1f"
+                  ",\"vram_used_mib\":%llu,\"vram_total_mib\":%llu",
                   static_cast<double>(d_temp), static_cast<double>(d_top_p),
                   d_top_k, static_cast<double>(d_pres), max_tokens_limit_, d_max_tok,
-                  d_no_think ? "true" : "false");
+                  d_no_think ? "true" : "false",
+                  lt.phase, lt.prefill_done, lt.prefill_total, lt.prefill_cached,
+                  lt.decode_done, lt.decode_limit, lt.context_used,
+                  lt.kv_vram_cap, lt.kv_spilled ? "true" : "false",
+                  lt.vram_experts, static_cast<double>(lt.live_tok_s),
+                  static_cast<unsigned long long>(vram_used_mib),
+                  static_cast<unsigned long long>(vram_total_mib));
     std::string body = "{\"status\":\"ok\",\"model\":\"" + json_escape(model_id_) +
                        "\",\"vm_rss_kb\":" + std::to_string(mem.vm_rss_kb) +
                        ",\"vm_swap_kb\":" + std::to_string(mem.vm_swap_kb) +

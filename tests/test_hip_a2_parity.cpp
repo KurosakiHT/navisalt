@@ -296,6 +296,38 @@ void compare_prefill(Device &d, const char *name, const float *batch, const floa
     require(peak < 1e-4f, name);
 }
 
+void check_k8_v4(Device &d) {
+    static_assert(sizeof(A2KV) == 808);
+    Vec p(9216), norm(256, 1), out(4096);
+    for (int i = 0; i < 512; i++)
+        p[8704 + i] = (i / 32) * ((i % 32) - 15.f) / 64.f;
+    auto scale = d.upload(norm.data(), norm.size());
+    auto kv = d.upload<A2KV>(nullptr, 1);
+    auto y = d.upload<float>(nullptr, out.size());
+    // Use dense attention directly so the sole token has unit softmax weight.
+    auto attention = d.load<decltype(&navisalt_a2_attention)>("navisalt_a2_attention");
+    check(attention(d.c, kv, scale, scale, d.upload(p.data(), p.size()), y, 1e-6f, 10000.f, 0, 1));
+    A2KV slot{};
+    check(d.fn_d2h(d.c, &slot, kv, sizeof slot));
+    check(d.fn_d2h(d.c, out.data(), y, out.size() * sizeof(float)));
+    float peak = 0;
+    for (int i = 0; i < 512; i++) {
+        _Float16 h;
+        std::memcpy(&h, &slot.vs[i / 32], 2);
+        float step = float(h);
+        require(step == float(_Float16((i / 32) * .25f / 7)), "V scale mismatch");
+        int q = (slot.v[i / 2] >> (4 * (i % 2))) & 15;
+        require(q != 8, "INT4 value outside symmetric range");
+        float value = float(q < 8 ? q : q - 16) * step;
+        float error = std::abs(value - p[8704 + i]);
+        require(error <= step * .501f, "INT4 reconstruction exceeds half step");
+        peak = std::max(peak, error);
+        for (int head = 0; head < 8; head++)
+            require(out[(i / 256 * 8 + head) * 256 + i % 256] == value * .5f, "dense V decode");
+    }
+    printf("K8_V4 sizeof(A2KV)=%zu max_abs_err=%g\n", sizeof(A2KV), peak);
+}
+
 void indexed_prefill(Device &d, int pos) {
     constexpr int n = 16;
     int blocks = (pos + n + 3) / 4;
@@ -314,29 +346,65 @@ void indexed_prefill(Device &d, int pos) {
     for (auto &kv : history) {
         for (int i = 0; i < 512; i++) {
             kv.k[i] = int(rng() % 127) - 63;
-            kv.v[i] = int(rng() % 127) - 63;
+            if (!(i & 1)) {
+                int lo = int(rng() % 15) - 7, hi = int(rng() % 15) - 7;
+                kv.v[i / 2] = (lo & 15) | ((hi & 15) << 4);
+            }
         }
-        kv.ks[0] = kv.ks[1] = kv.vs[0] = kv.vs[1] = .02f;
+        kv.ks[0] = kv.ks[1] = .02f;
+        for (auto &scale : kv.vs)
+            scale = 0x3000 + rng() % 1024;
     }
     auto w = d.upload(weights.data(), weights.size());
     auto scale = d.upload(norm.data(), norm.size());
     auto x = d.upload(mixed.data(), mixed.size());
     Vec sentinel(n * blocks, -1.f);
-    auto run = [&](int step) {
-        auto kv = d.upload(history.data(), history.size());
+    auto run = [&](int step, A2KV *mapped = nullptr, int staged = 0) {
+        auto kv = mapped ? mapped : d.upload(history.data(), history.size());
         auto p = d.upload(projection.data(), projection.size());
         auto out = d.upload<float>(nullptr, n * 4096);
         auto scores = d.upload(sentinel.data(), sentinel.size());
         A2Index idx{w, w + 128 * 2048, scale, scale, d.upload(pool.data(), pool.size()),
                     d.upload<float>(nullptr, 32 * 128), d.upload<float>(nullptr, n * 512),
-                    scores, d.upload<int>(nullptr, n * 512), blocks};
+                    scores, d.upload<int>(nullptr, n * 512), blocks, staged};
         for (int b = 0; b < n; b += step) {
             idx.scores = scores + b * blocks;
             check(d.fn_indexed(d.c, idx, x + b * 2048, kv, scale, scale, p + b * 9216,
                                out + b * 4096, 1e-6f, 10000.f, pos + b, step));
         }
+        if (pos == 32768 && staged) {
+            std::vector<int> selected(n * 512);
+            check(d.fn_d2h(d.c, selected.data(), idx.selected, selected.size() * sizeof(int)));
+            std::sort(selected.begin(), selected.end());
+            auto count = std::unique(selected.begin(), selected.end()) - selected.begin();
+            require(count > 4096, "expected staging overflow");
+            printf("Mapped KV overflow fallback unique blocks=%td\n", count);
+        }
         return std::pair{out, scores};
     };
+    if (pos >= 4096) {
+        void *host = nullptr, *mapped = nullptr;
+        size_t bytes = history.size() * sizeof(A2KV);
+        check(hipHostMalloc(&host, bytes, hipHostMallocMapped));
+        check(hipHostGetDevicePointer(&mapped, host, 0));
+        for (int step : {1, 4, 16}) {
+            if (pos == 32768 && step != n)
+                continue;
+            Vec direct(n * 4096), staged(n * 4096);
+            auto capture = [&](Vec &dst, int flag) {
+                std::memcpy(host, history.data(), bytes);
+                auto result = run(step, static_cast<A2KV *>(mapped), flag);
+                check(d.fn_d2h(d.c, dst.data(), result.first, dst.size() * sizeof(float)));
+            };
+            capture(direct, 0);
+            capture(staged, 1);
+            require(std::memcmp(direct.data(), staged.data(), direct.size() * sizeof(float)) == 0,
+                    "mapped KV staging mismatch");
+            printf("Mapped KV exact parity pos=%d n=%d\n", pos, step);
+        }
+        check(hipHostFree(host));
+        return;
+    }
     auto batch = run(n), single = run(1);
     printf("Indexed attention n=%d pos=%d\n", n, pos);
     compare_prefill(d, "Index scores", batch.second, single.second, n * blocks);
@@ -619,6 +687,9 @@ int main() try {
     apply_penalties_vec(d);
     q8_batch(d);
     cold_moe(d);
+    check_k8_v4(d);
+    indexed_prefill(d, 4096);
+    indexed_prefill(d, 32768);
     indexed_prefill(d, 2060);
     indexed_prefill(d, 2044);
     Vec x(8192);

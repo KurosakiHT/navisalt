@@ -71,6 +71,22 @@ struct RuntimeConfig {
 
 using RuntimeConfigFn = std::function<void(const RuntimeConfig&)>;
 
+struct LiveTelemetry {
+    int phase = 0; // 0=idle, 1=prefill, 2=decode
+    int prefill_done = 0;
+    int prefill_total = 0;
+    int prefill_cached = 0;
+    int decode_done = 0;
+    int decode_limit = 0;
+    int context_used = 0;
+    int kv_vram_cap = 0;
+    bool kv_spilled = false;
+    int vram_experts = 0;
+    float live_tok_s = 0.0f;
+};
+
+using TelemetryFn = std::function<LiveTelemetry()>;
+
 struct ServerMetrics {
     std::atomic<uint64_t> requests_total{0};
     std::atomic<uint64_t> requests_ok{0};
@@ -91,6 +107,7 @@ public:
                int default_max_tokens = 0, bool default_no_think = false,
                float default_presence_penalty = 0.0f);
     void set_runtime_config_callback(RuntimeConfigFn fn);
+    void set_telemetry_callback(TelemetryFn fn);
     ~HttpServer();
 
     HttpServer(const HttpServer&) = delete;
@@ -144,6 +161,7 @@ private:
     bool default_no_think_ = false;
     mutable std::mutex cfg_mutex_;
     RuntimeConfigFn runtime_cfg_fn_;
+    TelemetryFn telemetry_fn_;
 
     std::atomic<bool> running_{false};
     int listen_fd_ = -1;

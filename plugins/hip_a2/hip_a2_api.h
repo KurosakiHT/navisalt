@@ -75,8 +75,10 @@ typedef struct {
     size_t stride;
 } A2Experts;
 typedef struct {
-    int8_t k[512], v[512];
-    float ks[2], vs[2];
+    int8_t k[512];
+    float ks[2];
+    uint8_t v[256]; // Signed INT4, even dimension in the low nibble.
+    uint16_t vs[16]; // FP16 scale per 32 values.
 } A2KV;
 typedef struct {
     const uint8_t *key, *value;
@@ -102,6 +104,7 @@ typedef struct {
     float *raw, *query, *scores;
     int *selected;
     int blocks;
+    int kv_is_host;
 } A2Index;
 int navisalt_a2_indexed_attention(NavisaltHipA2Ctx *, A2Index, const float *mixed, A2KV *, const float *qn,
                                   const float *kn, float *p, float *out, float eps, float theta, int pos,

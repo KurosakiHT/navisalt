@@ -232,13 +232,37 @@ struct DryPenaltyEntry {
     float penalty = 0.0f;
 };
 
+inline void upsert_dry_entry(DryPenaltyEntry* out, int& count, int max_out,
+                             int32_t token, float pen) noexcept {
+    if (token < 0 || !(pen > 0.0f)) return;
+    for (int k = 0; k < count; ++k) {
+        if (out[k].token == token) {
+            if (pen > out[k].penalty) out[k].penalty = pen;
+            return;
+        }
+    }
+    if (count < max_out) {
+        out[count++] = DryPenaltyEntry{token, pen};
+        return;
+    }
+    int min_idx = 0;
+    for (int k = 1; k < count; ++k) {
+        if (out[k].penalty < out[min_idx].penalty) min_idx = k;
+    }
+    if (pen > out[min_idx].penalty) {
+        out[min_idx] = DryPenaltyEntry{token, pen};
+    }
+}
+
 // Collect exponential DRY (Don't Repeat Yourself) penalties for tokens that
 // would extend a verbatim n-gram suffix match of length >= allowed_length in
-// the recent sequence window. Keeps the max penalty per distinct token.
+// the recent sequence window, plus a collapse-gated local frequency penalty
+// over the last 64 tokens to break non-verbatim jitter/flood loops.
+// Keeps the max penalty per distinct token.
 inline int collect_dry_penalties(const int32_t* tokens, int len,
                                  DryPenaltyEntry* out, int max_out,
                                  float multiplier = 0.8f, float base = 1.75f,
-                                 int allowed_length = 4, int range = 4096) noexcept {
+                                 int allowed_length = 10, int range = 4096) noexcept {
     if (!tokens || !out || max_out <= 0 || len <= allowed_length ||
         !(multiplier > 0.0f) || !std::isfinite(multiplier) ||
         !(base >= 1.0f) || !std::isfinite(base) || allowed_length < 2) {
@@ -261,26 +285,45 @@ inline int collect_dry_penalties(const int32_t* tokens, int len,
         if (next_tok < 0) continue;
         const float pen = std::min(
             50.0f, multiplier * std::pow(base, static_cast<float>(m - allowed_length + 1)));
-        bool updated = false;
-        for (int k = 0; k < count; ++k) {
-            if (out[k].token == next_tok) {
-                if (pen > out[k].penalty) out[k].penalty = pen;
-                updated = true;
+        upsert_dry_entry(out, count, max_out, next_tok, pen);
+    }
+    // Collapse-gated local frequency penalty on the last 64 tokens.
+    const int w = std::min(len, 64);
+    int32_t uniq_tok[64];
+    int uniq_cnt[64];
+    int uniq_n = 0;
+    for (int i = len - w; i < len; ++i) {
+        const int32_t tok = tokens[i];
+        if (tok < 0) continue;
+        int found = -1;
+        for (int u = 0; u < uniq_n; ++u) {
+            if (uniq_tok[u] == tok) {
+                found = u;
                 break;
             }
         }
-        if (!updated) {
-            if (count < max_out) {
-                out[count++] = DryPenaltyEntry{next_tok, pen};
-            } else {
-                int min_idx = 0;
-                for (int k = 1; k < count; ++k) {
-                    if (out[k].penalty < out[min_idx].penalty) min_idx = k;
-                }
-                if (pen > out[min_idx].penalty) {
-                    out[min_idx] = DryPenaltyEntry{next_tok, pen};
-                }
-            }
+        if (found >= 0) {
+            ++uniq_cnt[found];
+        } else if (uniq_n < 64) {
+            uniq_tok[uniq_n] = tok;
+            uniq_cnt[uniq_n] = 1;
+            ++uniq_n;
+        }
+    }
+    const bool collapsed = (w >= 48 && uniq_n <= 10);
+    for (int u = 0; u < uniq_n; ++u) {
+        if (uniq_tok[u] < 0) continue;
+        float pen = 0.0f;
+        if (uniq_cnt[u] >= 16) {
+            pen = std::max(pen,
+                           std::min(30.0f, 1.5f * static_cast<float>(uniq_cnt[u] - 15)));
+        }
+        if (collapsed && uniq_cnt[u] >= 4) {
+            pen = std::max(pen,
+                           std::min(30.0f, 2.0f * static_cast<float>(uniq_cnt[u] - 3)));
+        }
+        if (pen > 0.0f) {
+            upsert_dry_entry(out, count, max_out, uniq_tok[u], pen);
         }
     }
     return count;
@@ -289,7 +332,7 @@ inline int collect_dry_penalties(const int32_t* tokens, int len,
 inline void apply_dry_penalty(float* logits, int logits_count,
                               const int32_t* token_ids, const int32_t* tokens, int len,
                               float multiplier = 0.8f, float base = 1.75f,
-                              int allowed_length = 4, int range = 4096) noexcept {
+                              int allowed_length = 10, int range = 4096) noexcept {
     if (!logits || logits_count <= 0) return;
     DryPenaltyEntry entries[64];
     const int n = collect_dry_penalties(tokens, len, entries, 64, multiplier, base,

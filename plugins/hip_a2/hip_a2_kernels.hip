@@ -36,7 +36,19 @@ struct TopKWorkspace {
     float vals[256 * 64];
     int32_t ids[256 * 64];
 };
+static_assert(sizeof(A2KV) == 808);
+constexpr int kMaxStagingBlocks = 4096;
+constexpr int kTailBase = 4 * kMaxStagingBlocks;
+struct KvStage {
+    A2KV slots[kTailBase + NAVISALT_A2_BATCH];
+    int unique_blocks[kMaxStagingBlocks];
+    int remapped_selected[NAVISALT_A2_BATCH * 512];
+    int tails[NAVISALT_A2_BATCH];
+    int count;
+};
 struct NavisaltHipA2Ctx {
+    KvStage *stage{};
+    bool stage_attempted{};
     hipStream_t stream{};
     hipEvent_t start{}, end{};
     Workspace *w{};
@@ -56,6 +68,8 @@ void navisalt_hip_a2_destroy(Ctx *c) {
         (void)hipStreamSynchronize(c->stream);
     if (c->w)
         (void)hipFree(c->w);
+    if (c->stage)
+        (void)hipFree(c->stage);
     if (c->topk)
         (void)hipFree(c->topk);
     if (c->start)
@@ -1142,14 +1156,26 @@ __global__ void kv_pack(A2KV *kv, const float *w, float *p, float eps, float the
         x = x * cosf(a) + (i < 32 ? -1 : 1) * k[i ^ 32] * sinf(a);
     }
     float ks = __half2float(__float2half(block_reduce<true>(fabsf(x)) / 127));
-    float vs = __half2float(__float2half(block_reduce<true>(fabsf(v)) / 127));
+    float peak = fabsf(v);
+    for (int d = 16; d; d /= 2)
+        peak = fmaxf(peak, __shfl_xor(peak, d, 32));
+    __half scale = __float2half(peak / 7.f);
+    float vs = __half2float(scale);
     auto &slot = kv[pos + b];
-    if (!i) {
+    if (!i)
         slot.ks[h] = ks;
-        slot.vs[h] = vs;
-    }
+    if (!(i % 32))
+        slot.vs[h * 8 + i / 32] = __half_as_ushort(scale);
     slot.k[h * 256 + i] = ks ? fmaxf(-127.f, fminf(127.f, rintf(x * (1.f / ks)))) : 0;
-    slot.v[h * 256 + i] = vs ? fmaxf(-127.f, fminf(127.f, rintf(v * (1.f / vs)))) : 0;
+    int q = vs ? int(fmaxf(-7.f, fminf(7.f, rintf(v / vs)))) & 15 : 0;
+    int other = __shfl_xor(q, 1, 32);
+    if (!(i & 1))
+        slot.v[h * 128 + i / 2] = q | (other << 4);
+}
+
+__device__ float kv_value(const A2KV &slot, int g, int i) {
+    int bits = (slot.v[g * 128 + i / 2] >> (4 * (i & 1))) & 15;
+    return ((bits ^ 8) - 8) * __half2float(__ushort_as_half(slot.vs[g * 8 + i / 32]));
 }
 
 // A verify batch can overwrite up to four rejected raw keys. A 32-slot
@@ -1349,11 +1375,104 @@ __global__ void sparse_query(const float *w, const float *p, float *qbuf, float 
     }
     qbuf[(size_t(b) * 16 + h) * 256 + i] = x;
 }
+// One workgroup owns the table. A bucket holds the input index of the
+// first occurrence, whose remapped offset is published before the second pass.
+constexpr int kHashSize = 8192;
+__device__ int stage_bucket(int slot) {
+    return (unsigned(slot / 4) * 2654435769u) >> 19;
+}
+__global__ void stage_remap(KvStage *stage, const int *selected, int pos, int n) {
+    __shared__ int owner[kHashSize], count;
+    int i = threadIdx.x;
+    for (int j = i; j < kHashSize; j += blockDim.x)
+        owner[j] = -1;
+    if (!i)
+        count = 0;
+    __syncthreads();
+    // Rows before the sparse threshold have no selection and use direct KV.
+    int first = max(0, 2048 - pos) * 512;
+    for (int j = first + i; j < n * 512; j += blockDim.x) {
+        int slot = selected[j];
+        for (int h = stage_bucket(slot); ; h = (h + 1) % kHashSize) {
+            int prev = atomicCAS(owner + h, -1, j);
+            if (prev == -1) {
+                int id = atomicAdd(&count, 1);
+                if (id < kMaxStagingBlocks) {
+                    stage->unique_blocks[id] = slot;
+                    stage->remapped_selected[j] = 4 * id;
+                }
+                break;
+            }
+            if (selected[prev] == slot)
+                break;
+        }
+        __syncthreads();
+        if (count > kMaxStagingBlocks) {
+            if (!i)
+                stage->count = count;
+            return;
+        }
+        __syncthreads();
+    }
+    if (!i)
+        stage->count = count;
+    for (int j = first + i; j < n * 512; j += blockDim.x) {
+        int slot = selected[j], h = stage_bucket(slot);
+        while (selected[owner[h]] != slot)
+            h = (h + 1) % kHashSize;
+        if (owner[h] != j)
+            stage->remapped_selected[j] = stage->remapped_selected[owner[h]];
+    }
+    // Up to five partial blocks, each with at most three causal tokens.
+    // Reuse a selected block when a later row has already completed it.
+    if (i < n) {
+        int tail = (pos + i + 1) & ~3;
+        int h = stage_bucket(tail);
+        while (owner[h] >= 0 && selected[owner[h]] != tail)
+            h = (h + 1) % kHashSize;
+        stage->tails[i] = owner[h] >= 0 ? stage->remapped_selected[owner[h]]
+                                        : kTailBase + 3 * (tail / 4 - pos / 4);
+    }
+}
+
+__global__ void stage_gather(KvStage *stage, const A2KV *kv, int pos, int n) {
+    int id = blockIdx.x, count = stage->count;
+    if (count > kMaxStagingBlocks)
+        return;
+    int src, dst, tokens;
+    if (id < count) {
+        src = stage->unique_blocks[id];
+        dst = 4 * id;
+        tokens = 4;
+    } else {
+        int b = id - count;
+        if (b >= n || stage->tails[b] < kTailBase)
+            return;
+        tokens = (pos + b + 1) % 4;
+        if (!tokens || (tokens < 3 && b + 1 < n))
+            return;
+        src = pos + b + 1 - tokens;
+        dst = stage->tails[b];
+    }
+    auto from = reinterpret_cast<const uint2 *>(kv + src);
+    auto to = reinterpret_cast<uint2 *>(stage->slots + dst);
+    for (int j = threadIdx.x; j < tokens * int(sizeof(A2KV) / sizeof(uint2)); j += blockDim.x)
+        to[j] = from[j];
+}
+
+__device__ void staged_row(const KvStage *stage, int b, const A2KV *&kv, const int *&blocks, int &tail) {
+    if (stage && stage->count <= kMaxStagingBlocks) {
+        kv = stage->slots;
+        blocks = stage->remapped_selected + b * 512;
+        tail = stage->tails[b];
+    }
+}
+
 __device__ int sparse_slot(const int *blocks, bool sparse, int tail, int j) {
     return sparse ? (j < 2048 ? blocks[j / 4] + j % 4 : tail + j - 2048) : j;
 }
 __global__ void sparse_scores(const A2KV *kv, const float *qbuf, float *scores, const int *selected,
-                              int pos) {
+                              int pos, const KvStage *stage) {
     __shared__ float qs[8][256];
     __shared__ __align__(8) uint2 kt[kSparseTile][32];
     __shared__ float kscale[kSparseTile];
@@ -1368,6 +1487,8 @@ __global__ void sparse_scores(const A2KV *kv, const float *qbuf, float *scores, 
     int tail = count0 / 4 * 4;
     int count = sparse ? 2048 + count0 % 4 : count0;
     const int *blocks = selected + b * 512;
+    if (sparse)
+        staged_row(stage, b, kv, blocks, tail);
     int start = count * split / kSparseSplits;
     int end = count * (split + 1) / kSparseSplits;
     __syncthreads();
@@ -1400,14 +1521,11 @@ __global__ void sparse_scores(const A2KV *kv, const float *qbuf, float *scores, 
         __syncthreads();
     }
 }
-__global__ void sparse_softmax(const A2KV *kv, float *scores, const int *selected, int pos) {
+__global__ void sparse_softmax(float *scores, int pos) {
     int i = threadIdx.x, h = blockIdx.x, b = blockIdx.y;
     int count0 = pos + b + 1;
     bool sparse = count0 > 2048;
-    int tail = count0 / 4 * 4;
     int count = sparse ? 2048 + count0 % 4 : count0;
-    int g = h / 8;
-    const int *blocks = selected + b * 512;
     float *s = scores + (size_t(b) * 16 + h) * A2Scores;
     float peak = -INFINITY;
     for (int j = i; j < count; j += 256)
@@ -1417,13 +1535,11 @@ __global__ void sparse_softmax(const A2KV *kv, float *scores, const int *selecte
     for (int j = i; j < count; j += 256)
         mass += s[j] = expf(s[j] - peak);
     mass = block_reduce(mass);
-    for (int j = i; j < count; j += 256) {
-        int slot = sparse ? (j < 2048 ? blocks[j / 4] + j % 4 : tail + j - 2048) : j;
-        s[j] = s[j] / mass * kv[slot].vs[g];
-    }
+    for (int j = i; j < count; j += 256)
+        s[j] /= mass;
 }
 __global__ void sparse_values(const A2KV *kv, const float *scores, const float *p, float *out,
-                              const int *selected, int pos) {
+                              const int *selected, int pos, const KvStage *stage) {
     int i = blockIdx.x * 64 + threadIdx.x, h = blockIdx.y, b = blockIdx.z;
     int count0 = pos + b + 1;
     bool sparse = count0 > 2048;
@@ -1431,6 +1547,8 @@ __global__ void sparse_values(const A2KV *kv, const float *scores, const float *
     int count = sparse ? 2048 + count0 % 4 : count0;
     int g = h / 8;
     const int *blocks = selected + b * 512;
+    if (sparse)
+        staged_row(stage, b, kv, blocks, tail);
     const float *s = scores + (size_t(b) * 16 + h) * A2Scores;
     float y = 0;
     int j = 0;
@@ -1440,7 +1558,7 @@ __global__ void sparse_values(const A2KV *kv, const float *scores, const float *
 #pragma unroll
             for (int k = 0; k < kValU; k++) {
                 int slot = blocks[(j + k) / 4] + k % 4;
-                vv[k] = float(kv[slot].v[g * 256 + i]);
+                vv[k] = kv_value(kv[slot], g, i);
                 pp[k] = s[j + k];
             }
 #pragma unroll
@@ -1450,7 +1568,7 @@ __global__ void sparse_values(const A2KV *kv, const float *scores, const float *
     }
     for (; j < count; j++) {
         int slot = sparse ? tail + j - 2048 : j;
-        y += s[j] * kv[slot].v[g * 256 + i];
+        y += s[j] * kv_value(kv[slot], g, i);
     }
     out[b * 4096 + h * 256 + i] = y * sigmoid(p[b * 9216 + h * 512 + 256 + i]);
 }
@@ -1503,7 +1621,7 @@ __global__ void attention(const A2KV *kv, const float *w, const float *p, float 
         mass += scores[j] = expf(scores[j] - peak);
     mass = block_reduce(mass);
     for (int j = i; j < count; j += 256)
-        scores[j] = scores[j] / mass * kv[slot(j)].vs[g];
+        scores[j] /= mass;
     __syncthreads();
     float y = 0;
     // Fetch multiple scattered micro-blocks before accumulating the
@@ -1513,11 +1631,11 @@ __global__ void attention(const A2KV *kv, const float *w, const float *p, float 
         for (; j < 2048; j += 16) {
 #pragma unroll
             for (int k = 0; k < 16; k++)
-                y += scores[j + k] * kv[blocks[(j + k) / 4] + k % 4].v[g * 256 + i];
+                y += scores[j + k] * kv_value(kv[blocks[(j + k) / 4] + k % 4], g, i);
         }
     }
     for (; j < count; j++)
-        y += scores[j] * kv[slot(j)].v[g * 256 + i];
+        y += scores[j] * kv_value(kv[slot(j)], g, i);
     out[b * 4096 + h * 256 + i] = y * sigmoid(p[256 + i]);
 }
 __global__ void ple_gate(A2Ple l, float *res, float *k, const float *v, float eps, int pos, int n) {
@@ -1820,11 +1938,28 @@ int navisalt_a2_indexed_attention(Ctx *c, A2Index idx, const float *mixed, A2KV 
         index_score<true><<<grid, 256, 0, s>>>(idx, pos, n);
     index_select<<<n, 256, 0, s>>>(idx, pos);
     kv_pack<<<dim3(2, n), 256, 0, s>>>(kv, kn, p, eps, theta, pos);
+    KvStage *stage = nullptr;
+    if (idx.kv_is_host) {
+        if (!c->stage_attempted) {
+            c->stage_attempted = true;
+            TRY(hipGetLastError());
+            void *ptr = nullptr;
+            if (hipMallocAsync(&ptr, sizeof(KvStage), s) == hipSuccess)
+                c->stage = static_cast<KvStage *>(ptr);
+            else
+                (void)hipGetLastError(); // Optional staging, retain direct access.
+        }
+        stage = c->stage;
+        if (stage) {
+            stage_remap<<<1, 256, 0, s>>>(stage, idx.selected, pos, n);
+            stage_gather<<<min(n * 512, kMaxStagingBlocks) + n, 128, 0, s>>>(stage, kv, pos, n);
+        }
+    }
     auto scores = c->w->sparse();
     auto qbuf = c->w->sparse_q();
     sparse_query<<<dim3(16, n), 256, 0, s>>>(qn, p, qbuf, eps, theta, pos);
-    sparse_scores<<<dim3(kSparseSplits, 2, n), 256, 0, s>>>(kv, qbuf, scores, idx.selected, pos);
-    sparse_softmax<<<dim3(16, n), 256, 0, s>>>(kv, scores, idx.selected, pos);
-    sparse_values<<<dim3(4, 16, n), 64, 0, s>>>(kv, scores, p, out, idx.selected, pos);
+    sparse_scores<<<dim3(kSparseSplits, 2, n), 256, 0, s>>>(kv, qbuf, scores, idx.selected, pos, stage);
+    sparse_softmax<<<dim3(16, n), 256, 0, s>>>(scores, pos);
+    sparse_values<<<dim3(4, 16, n), 64, 0, s>>>(kv, scores, p, out, idx.selected, pos, stage);
     return hipGetLastError();
 }

@@ -66,10 +66,10 @@ static void test_sparse_qsa() {
                 zeros(4 * 512),
                 zeros(4 * 513),
                 upload(std::vector<int>(4 * 512, -1)),
-                513};
+                513, 0};
     std::vector<float> p(4 * 9216);
     for (int b = 0; b < 4; b++)
-        p[b * 9216 + 8192 + 512] = 127;
+        p[b * 9216 + 8192 + 512] = 126;
     auto out = zeros(4 * 4096);
     check(navisalt_a2_indexed_attention(ctx, idx, upload(std::vector<float>(4 * 2048, 1.f)),
                                         upload(std::vector<A2KV>(2052)), norm, norm, upload(p), out, 1e-6f,
@@ -82,7 +82,7 @@ static void test_sparse_qsa() {
         for (int j = 0; j < 512; j++)
             if (selected[b][j] != 4 * (j + (b == 3 && j == 511)))
                 throw std::runtime_error("Incorrect QSA top blocks");
-        float expected = .5f * 127 * (b + 1) / (2048 + (b + 1) % 4);
+        float expected = .5f * 126 * (b + 1) / (2048 + (b + 1) % 4);
         if (!(std::abs(values[b][0] - expected) < 1e-6f))
             throw std::runtime_error("Incorrect sparse attention tail");
     }
@@ -151,7 +151,7 @@ static void test_sparse_qsa_rules() {
     auto dkv = upload(kv);
     auto dkn256 = upload(norm256), dqn256 = upload(norm256);
     auto dp = upload(p), dout = upload(out);
-    A2Index idx{dk, dq, dkn, dqn, dpool, draw, dquery, dscores, dselected, blocks};
+    A2Index idx{dk, dq, dkn, dqn, dpool, draw, dquery, dscores, dselected, blocks, 0};
 
     auto set_pool = [&](int kind) {
         for (int j = 0; j < blocks; j++) {
@@ -217,15 +217,20 @@ static void test_sparse_qsa_rules() {
     // the unpooled tail and the four new KV slots packed by this batch.
     for (int i = 0; i < B * 9216; i++)
         p[i] = float((i * 37 + 101) % 1001 - 500) / 500.f;
-    for (int t = 0; t < blocks * 4; t++)
-        for (int h = 0; h < 2; h++) {
-            kv[t].ks[h] = .01f + .0005f * (t % 11);
-            kv[t].vs[h] = .02f + .0003f * (t % 7);
-            for (int d = 0; d < 256; d++) {
-                kv[t].k[h * 256 + d] = int8_t((t * 13 + h * 29 + d * 7) % 251 - 125);
-                kv[t].v[h * 256 + d] = int8_t((t * 17 + h * 23 + d * 11) % 253 - 126);
+    auto reset_kv = [&] {
+        for (int t = 0; t < blocks * 4; t++)
+            for (int h = 0; h < 2; h++) {
+                kv[t].ks[h] = .01f + .0005f * (t % 11);
+                for (int g = 0; g < 8; g++)
+                    kv[t].vs[h * 8 + g] = f16_bits(.25f + .01f * ((t + g) % 7));
+                for (int d = 0; d < 256; d++)
+                    kv[t].k[h * 256 + d] = int8_t((t * 13 + h * 29 + d * 7) % 251 - 125);
+                auto nibble = [&](int d) { return ((t * 17 + h * 23 + d * 11) % 15 - 7) & 15; };
+                for (int d = 0; d < 256; d += 2)
+                    kv[t].v[h * 128 + d / 2] = nibble(d) | (nibble(d + 1) << 4);
             }
-        }
+    };
+    reset_kv();
     set_pool(2);
     check(navisalt_hip_a2_h2d(ctx, dp, p.data(), p.size() * 4));
     check(navisalt_hip_a2_h2d(ctx, dkv, kv.data(), kv.size() * sizeof(A2KV)));
@@ -288,15 +293,16 @@ static void test_sparse_qsa_rules() {
                 x = std::exp(x - peak);
                 mass += x;
             }
-            for (int j = 0; j < count; j++) {
-                int slot = j < 2048 ? batch_sel[b * 512 + j / 4] + j % 4 : tail + j - 2048;
-                sc[j] = sc[j] / mass * kv[slot].vs[g];
-            }
+            for (float &x : sc)
+                x /= mass;
             for (int d = 0; d < 256; d++) {
                 float y = 0;
                 for (int j = 0; j < count; j++) {
                     int slot = j < 2048 ? batch_sel[b * 512 + j / 4] + j % 4 : tail + j - 2048;
-                    y += sc[j] * float(kv[slot].v[g * 256 + d]);
+                    int bits = (kv[slot].v[g * 128 + d / 2] >> (4 * (d & 1))) & 15;
+                    _Float16 scale;
+                    std::memcpy(&scale, &kv[slot].vs[g * 8 + d / 32], 2);
+                    y += sc[j] * ((bits >= 8 ? bits - 16 : bits) * float(scale));
                 }
                 float value = y * sigmoid(pp[256 + d]);
                 int off = b * 4096 + h * 256 + d;
@@ -314,15 +320,7 @@ static void test_sparse_qsa_rules() {
 
     // The same four tokens decoded one at a time must match the verify batch.
     set_pool(2);
-    for (int t = 0; t < blocks * 4; t++)
-        for (int h = 0; h < 2; h++) {
-            kv[t].ks[h] = .01f + .0005f * (t % 11);
-            kv[t].vs[h] = .02f + .0003f * (t % 7);
-            for (int d = 0; d < 256; d++) {
-                kv[t].k[h * 256 + d] = int8_t((t * 13 + h * 29 + d * 7) % 251 - 125);
-                kv[t].v[h * 256 + d] = int8_t((t * 17 + h * 23 + d * 11) % 253 - 126);
-            }
-        }
+    reset_kv();
     check(navisalt_hip_a2_h2d(ctx, dkv, kv.data(), kv.size() * sizeof(A2KV)));
     float seq_peak = 0;
     double seq_err = 0, seq_base = 0;
