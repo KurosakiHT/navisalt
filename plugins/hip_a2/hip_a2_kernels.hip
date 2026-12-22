@@ -9,6 +9,13 @@ struct Group {
 };
 static_assert(NAVISALT_A2_BATCH * 9 <= 256);
 constexpr int A2Scores = 2051;
+// Routing picks distinct experts per token, so each rank has at most one
+// physical slot per token (including the gap for each shared expert).
+struct ExpertGroups {
+    int count, ids[NAVISALT_A2_BATCH * 8];
+    int sizes[256];
+    uint8_t slots[256][NAVISALT_A2_BATCH];
+};
 struct Workspace {
     Group act[512];
     int ids[256];
@@ -20,6 +27,7 @@ struct Workspace {
     static constexpr size_t QueryOffset = ScoresOffset + NAVISALT_A2_BATCH * 16 * A2Scores;
     static constexpr size_t Capacity = QueryOffset + NAVISALT_A2_BATCH * 16 * 256;
     float gu[Capacity];
+    ExpertGroups groups;
     float *down() { return gu + DownOffset; }
     float *sparse() { return gu + ScoresOffset; }
     float *sparse_q() { return gu + QueryOffset; }
@@ -203,7 +211,7 @@ __device__ float wave_sum(float v) {
 enum Projection { Dense, Pair, Down };
 // Each wave handles four adjacent rows. Lane p reads pair p (8 columns)
 // from all four rows, reusing the same two packed activation words.
-template <bool eight, Projection kind, bool routed = false, bool skip_shared = false>
+template <bool eight, Projection kind, bool routed = false>
 __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size_t stride = 0,
                         const int32_t *ids = nullptr, int gate_bytes = 0, A2Experts e = {}) {
     constexpr int kTileBytes = eight ? 1568 : 1056;
@@ -216,10 +224,6 @@ __global__ void project(const uint8_t *m, const Group *a, float *y, int ng, size
     if constexpr (routed && kind == Pair) {
         if (!e.fmt)
             b = eight ? b * 9 + 8 : b + b / 8;
-        else if constexpr (skip_shared)
-            b = b + b / 8;
-    } else if constexpr (routed && skip_shared) {
-        b = b + b / 8;
     }
     if constexpr (routed) {
         int id = ids[b];
@@ -528,6 +532,93 @@ __global__ void routed_batch(const Group *a, float *y, size_t stride, const int3
         }
     }
 }
+__global__ void group_experts(const int *ids, ExpertGroups *groups, int n) {
+    __shared__ int sizes[256], count;
+    int i = threadIdx.x;
+    sizes[i] = 0;
+    if (!i)
+        count = 0;
+    __syncthreads();
+    if (i < n * 8) {
+        int slot = i + i / 8;
+        int id = ids[slot];
+        int k = atomicAdd(&sizes[id], 1);
+        groups->slots[id][k] = slot;
+        if (!k)
+            groups->ids[atomicAdd(&count, 1)] = id;
+    }
+    __syncthreads();
+    groups->sizes[i] = sizes[i];
+    if (!i)
+        groups->count = count;
+}
+
+template <Projection kind, bool eight>
+__global__ __launch_bounds__(128) void routed_prefill(const Group *a, float *y, const ExpertGroups *groups,
+                                                      int gate_bytes, A2Experts e) {
+    if (int(blockIdx.y) >= groups->count)
+        return;
+    constexpr int ng = kind == Pair ? 8 : 2;
+    constexpr int tile_bytes = eight ? 1568 : 1056;
+    const int lane = threadIdx.x % 32, r = threadIdx.x / 32 * 4;
+    const int id = groups->ids[blockIdx.y];
+    const bool cold = id >= e.resident;
+    auto base = cold ? e.cold + size_t(id - e.resident) * e.stride : e.hot + size_t(id) * e.stride;
+    base += (kind == Pair ? blockIdx.z : 2) * gate_bytes + blockIdx.x * ng * tile_bytes;
+    y += blockIdx.x * 16 + r + blockIdx.z * 512;
+
+    // Keep the packed weights for all input groups in registers. This needs
+    // only four accumulators even when all sixteen tokens share an expert.
+    __shared__ __align__(16) uint8_t cold_tile[tile_bytes];
+    unsigned low[ng], middle[ng], high[ng];
+    __half scales[ng][4];
+#pragma unroll
+    for (int g = 0; g < ng; g++) {
+        auto t = base + g * tile_bytes;
+        if (cold) {
+            if (threadIdx.x < tile_bytes / 16)
+                reinterpret_cast<uint4 *>(cold_tile)[threadIdx.x] =
+                    reinterpret_cast<const uint4 *>(t)[threadIdx.x];
+            __syncthreads();
+            t = cold_tile;
+        }
+        auto p = t + 32 + lane * 32 + r;
+        low[g] = *reinterpret_cast<const unsigned *>(p);
+        middle[g] = *reinterpret_cast<const unsigned *>(p + 16);
+        high[g] = eight ? *reinterpret_cast<const unsigned *>(t + 1056 + lane * 16 + r) : 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++)
+            scales[g][j] = reinterpret_cast<const __half *>(t)[r + j];
+        if (cold)
+            __syncthreads();
+    }
+    for (int k = 0; k < groups->sizes[id]; k++) {
+        int slot = groups->slots[id][k];
+        auto input = a + (kind == Pair ? slot / 9 : slot) * ng;
+        float acc[4] = {};
+#pragma unroll
+        for (int g = 0; g < ng; g++) {
+            unsigned lo = low[g], mid = middle[g], hi = high[g];
+            int x = input[g].q[2 * lane], z = input[g].q[2 * lane + 1];
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int sum = dot<eight>(lo, hi, x, 0);
+                sum = dot<eight>(mid, hi >> 4, z, sum);
+                acc[j] += float(sum) * (__half2float(scales[g][j]) * input[g].scale);
+                lo >>= 8;
+                mid >>= 8;
+                hi >>= 8;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float val = wave_sum(acc[j]);
+            if (!lane)
+                y[slot * (kind == Pair ? 1024 : 2048) + j] = val;
+        }
+    }
+}
+
 void launch_dense_batch(hipStream_t s, const uint8_t *m, const Group *a, float *y, int rows, int ng, int n) {
     if (n == 1) {
         project<true, Dense><<<rows / 16, 128, 0, s>>>(m, a, y, ng);
@@ -914,6 +1005,8 @@ int navisalt_a2_moe(Ctx *c, A2Experts e, const float *x, float *res, const float
     auto w = c->w;
     launch_rows_q8<D, 256>(s, 256, e.router, x, w->gu, nullptr, n);
     route<<<n, 256, 0, s>>>(e, x, w->gu, w->ids, w->prob);
+    if (n > 4)
+        group_experts<<<1, 256, 0, s>>>(w->ids, &w->groups, n);
     prepare<Batch><<<dim3(8, n), 256, 0, s>>>(x, e.inv, w->act, seed);
     int bytes = e.fmt ? 401408 : 270336;
     if (n == 1) {
@@ -956,16 +1049,16 @@ int navisalt_a2_moe(Ctx *c, A2Experts e, const float *x, float *res, const float
             launch_shared_batch<Down>(s, e.shared, w->act + 8 * 2, w->down() + 8 * 2048, n);
         } else {
             if (!e.fmt)
-                project<false, Pair, true, true>
-                    <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
+                routed_prefill<Pair, false>
+                    <<<dim3(32, n * 8, 2), 128, 0, s>>>(w->act, w->gu, &w->groups, bytes, e);
             else
-                project<true, Pair, true, true>
-                    <<<dim3(32, n * 8, 2), 128, 0, s>>>(e.hot, w->act, w->gu, 8, e.stride, w->ids, bytes, e);
+                routed_prefill<Pair, true>
+                    <<<dim3(32, n * 8, 2), 128, 0, s>>>(w->act, w->gu, &w->groups, bytes, e);
             launch_shared_batch<Pair>(s, e.shared, w->act, w->gu + 8 * 1024, n);
             prepare<Routed>
                 <<<dim3(2, n * 9), 256, 0, s>>>(w->gu, e.expert_dn, w->act, seed + 2, true, 0, e.shared_dn);
-            project<true, Down, true, true>
-                <<<dim3(128, n * 8), 128, 0, s>>>(e.hot, w->act, w->down(), 2, e.stride, w->ids, bytes, e);
+            routed_prefill<Down, true>
+                <<<dim3(128, n * 8), 128, 0, s>>>(w->act, w->down(), &w->groups, bytes, e);
             launch_shared_batch<Down>(s, e.shared, w->act + 8 * 2, w->down() + 8 * 2048, n);
         }
     }
@@ -1103,20 +1196,30 @@ __global__ void index_norm(A2Index idx, float eps, float theta, int pos) {
     else
         idx.query[b * 512 + h * 128 + i] = x;
 }
-__global__ void index_score(A2Index idx, int pos) {
-    int b = blockIdx.y, i = threadIdx.x % 32, j = blockIdx.x * 8 + threadIdx.x / 32;
-    if (pos + b < 2048 || j >= (pos + b + 1) / 4)
+template <bool batch>
+__global__ void index_score(A2Index idx, int pos, int n) {
+    int i = threadIdx.x % 32, j = blockIdx.x * 8 + threadIdx.x / 32;
+    if (pos + n <= 2048 || j >= (pos + n) / 4)
         return;
     auto k = reinterpret_cast<const __half *>(idx.pool) + j * 128;
-    float score = 0;
-    for (int h = 0; h < 4; h++) {
-        float sum = 0;
-        for (int d = i; d < 128; d += 32)
-            sum += idx.query[b * 512 + h * 128 + d] * __half2float(k[d]);
-        score += fmaxf(0.f, wave_sum(sum));
+    float key[4];
+#pragma unroll
+    for (int d = 0; d < 4; d++)
+        key[d] = __half2float(k[i + 32 * d]);
+    for (int b = 0; b < (batch ? n : 1); b++) {
+        if (batch && (pos + b < 2048 || j >= (pos + b + 1) / 4))
+            continue;
+        float score = 0;
+        for (int h = 0; h < 4; h++) {
+            float sum = 0;
+#pragma unroll
+            for (int d = 0; d < 4; d++)
+                sum += idx.query[b * 512 + h * 128 + i + 32 * d] * key[d];
+            score += fmaxf(0.f, wave_sum(sum));
+        }
+        if (!i)
+            idx.scores[b * idx.blocks + j] = score;
     }
-    if (!i)
-        idx.scores[b * idx.blocks + j] = score;
 }
 // Positive IEEE floats have unsigned integer order. Find the 512th
 // score with three wide radix passes, then compact in time order, breaking
@@ -1710,7 +1813,11 @@ int navisalt_a2_indexed_attention(Ctx *c, A2Index idx, const float *mixed, A2KV 
     index_norm<<<dim3(5, n), 128, 0, s>>>(idx, eps, theta, pos);
     if (pos + n <= 2048)
         return navisalt_a2_attention(c, kv, qn, kn, p, out, eps, theta, pos, n);
-    index_score<<<dim3((pos + n + 31) / 32, n), 256, 0, s>>>(idx, pos);
+    dim3 grid((pos + n + 31) / 32, 1);
+    if (n == 1)
+        index_score<false><<<grid, 256, 0, s>>>(idx, pos, 1);
+    else
+        index_score<true><<<grid, 256, 0, s>>>(idx, pos, n);
     index_select<<<n, 256, 0, s>>>(idx, pos);
     kv_pack<<<dim3(2, n), 256, 0, s>>>(kv, kn, p, eps, theta, pos);
     auto scores = c->w->sparse();
