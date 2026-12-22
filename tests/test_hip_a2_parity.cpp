@@ -51,6 +51,8 @@ struct Device {
     API(batch_scratch);
     API(hc_async);
 #undef API
+    decltype(&navisalt_a2_indexed_attention) fn_indexed =
+        load<decltype(&navisalt_a2_indexed_attention)>("navisalt_a2_indexed_attention");
     using MoeFn = int (*)(NavisaltHipA2Ctx *, A2Experts, const float *, float *, const float *, uint64_t, int);
     MoeFn fn_a2_moe = load<MoeFn>("navisalt_a2_moe");
     using PenaltyTopKFn = int (*)(NavisaltHipA2Ctx *, float *, int, const int32_t *, int, float, int,
@@ -280,17 +282,85 @@ void q8_batch(Device &d) {
             "Q8_0 batch GEMV accepted zero rows");
     printf("Q8_0 batch GEMV matches per-row accumulation bitwise (%d x %d rows)\n", n, rows);
 }
+void compare_prefill(Device &d, const char *name, const float *batch, const float *single, size_t count) {
+    Vec got(count), ref(count);
+    check(d.fn_d2h(d.c, got.data(), batch, count * sizeof(float)));
+    check(d.fn_d2h(d.c, ref.data(), single, count * sizeof(float)));
+    float peak = 0;
+    for (size_t i = 0; i < count; i++) {
+        float diff = std::abs(got[i] - ref[i]);
+        require(std::isfinite(diff), "nonfinite prefill result");
+        peak = std::max(peak, diff);
+    }
+    printf("%s max_abs_err=%.10g\n", name, peak);
+    require(peak < 1e-4f, name);
+}
+
+void indexed_prefill(Device &d, int pos) {
+    constexpr int n = 16;
+    int blocks = (pos + n + 3) / 4;
+    std::mt19937 rng(721);
+    Vec mixed(n * 2048), projection(n * 9216), norm(256, 1);
+    for (auto &v : mixed)
+        v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    for (auto &v : projection)
+        v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    std::vector<uint16_t> weights(640 * 2048), pool(blocks * 128);
+    for (auto &v : weights)
+        v = (rng() & 1) ? 0x3c80 : 0xbc80; // BF16 +/- 1/64
+    for (auto &v : pool)
+        v = (rng() & 1) ? 0x3c00 : 0xbc00; // FP16 +/- 1
+    std::vector<A2KV> history(pos + n);
+    for (auto &kv : history) {
+        for (int i = 0; i < 512; i++) {
+            kv.k[i] = int(rng() % 127) - 63;
+            kv.v[i] = int(rng() % 127) - 63;
+        }
+        kv.ks[0] = kv.ks[1] = kv.vs[0] = kv.vs[1] = .02f;
+    }
+    auto w = d.upload(weights.data(), weights.size());
+    auto scale = d.upload(norm.data(), norm.size());
+    auto x = d.upload(mixed.data(), mixed.size());
+    Vec sentinel(n * blocks, -1.f);
+    auto run = [&](int step) {
+        auto kv = d.upload(history.data(), history.size());
+        auto p = d.upload(projection.data(), projection.size());
+        auto out = d.upload<float>(nullptr, n * 4096);
+        auto scores = d.upload(sentinel.data(), sentinel.size());
+        A2Index idx{w, w + 128 * 2048, scale, scale, d.upload(pool.data(), pool.size()),
+                    d.upload<float>(nullptr, 32 * 128), d.upload<float>(nullptr, n * 512),
+                    scores, d.upload<int>(nullptr, n * 512), blocks};
+        for (int b = 0; b < n; b += step) {
+            idx.scores = scores + b * blocks;
+            check(d.fn_indexed(d.c, idx, x + b * 2048, kv, scale, scale, p + b * 9216,
+                               out + b * 4096, 1e-6f, 10000.f, pos + b, step));
+        }
+        return std::pair{out, scores};
+    };
+    auto batch = run(n), single = run(1);
+    printf("Indexed attention n=%d pos=%d\n", n, pos);
+    compare_prefill(d, "Index scores", batch.second, single.second, n * blocks);
+    compare_prefill(d, "Indexed attention", batch.first, single.first, n * 4096);
+    check(d.fn_d2h(d.c, sentinel.data(), batch.second, sentinel.size() * sizeof(float)));
+    for (int b = 0; b < n; b++)
+        for (int j = 0; j < blocks; j++) {
+            bool valid = pos + b >= 2048 && j < (pos + b + 1) / 4;
+            float score = sentinel[b * blocks + j];
+            require(valid ? score >= 0 : score == -1, "noncausal index score");
+        }
+}
+
 void cold_moe(Device &d) {
     constexpr int D = 2048, H = 8192, B = 4;
     // A2_8L expert: 3 matrices, each [rows/16 x cols/256] 1568-byte tiles.
     constexpr size_t tile = 1568, stride = 1204224, matrix = 401408;
-    auto fill_a2 = [&](std::vector<uint8_t> &v, uint32_t salt) {
-        for (size_t off = 0; off < v.size(); off += tile) {
+    auto fill_a2 = [&](std::vector<uint8_t> &v, uint32_t salt, size_t tile_size = 1568) {
+        for (size_t off = 0; off < v.size(); off += tile_size) {
             for (int r = 0; r < 16; r++) {
                 uint16_t scale = 0x1400; // 2^-10
                 std::memcpy(v.data() + off + 2 * r, &scale, 2);
             }
-            for (size_t j = 32; j < tile; j++)
+            for (size_t j = 32; j < tile_size; j++)
                 v[off + j] = uint8_t((off * 13 + j * 29 + salt * 71) & 255);
         }
     };
@@ -374,7 +444,57 @@ void cold_moe(Device &d) {
         printf("Trunk MoE n=%d hot/cold parity\n", n);
     }
     check(d.fn_sync(d.c));
-    (void)hipHostFree(cold_host);
+    check(hipHostFree(cold_host));
+
+    // Twelve eligible experts. Vary the router scores so that ranks recur
+    // at different positions in the top eight, including across wave boundaries.
+    constexpr int N = 16, experts = 12, resident = 5;
+    for (int r = 0; r < 256; r++)
+        for (int b = 0; b < 64; b++) {
+            auto p = router.data() + (r * 64 + b) * 34;
+            std::fill(p + 2, p + 34, 0);
+            if (r < experts && b == 0)
+                p[2 + r] = (r == 0 || r == resident) ? 4 : 1; // One hot and one cold rank in all tokens.
+        }
+    check(d.fn_h2d(d.c, d_router, router.data(), router.size()));
+    x.resize(N * D);
+    inj.resize(N * 4);
+    res0.resize(N * H);
+    for (float &v : x)
+        v = .5f + dist(rng);
+    for (float &v : inj)
+        v = dist(rng);
+    d_x = d.upload(x.data(), x.size());
+    d_inj = d.upload(inj.data(), inj.size());
+    for (int fmt : {0, 1}) {
+        size_t gate_bytes = fmt ? matrix : 270336;
+        size_t bytes = 2 * gate_bytes + matrix;
+        pool.resize(experts * bytes);
+        for (int i = 0; i < experts; i++) {
+            std::vector<uint8_t> gu(2 * gate_bytes), down(matrix);
+            fill_a2(gu, i + 1, fmt ? tile : 1056);
+            fill_a2(down, i + 31);
+            std::memcpy(pool.data() + i * bytes, gu.data(), gu.size());
+            std::memcpy(pool.data() + i * bytes + gu.size(), down.data(), down.size());
+        }
+        auto hot = d.upload(pool.data(), resident * bytes);
+        size_t cold_bytes = (experts - resident) * bytes;
+        check(hipHostMalloc(&cold_host, cold_bytes, hipHostMallocMapped));
+        check(hipHostGetDevicePointer(&cold_dev, cold_host, 0));
+        std::memcpy(cold_host, pool.data() + resident * bytes, cold_bytes);
+        A2Experts e{d_router, d_shared, hot, static_cast<const uint8_t *>(cold_dev), d_gate,
+                    d_inv, d_sdn, d_edn, d_rank, resident, fmt, bytes};
+        auto single = d.upload(res0.data(), res0.size());
+        for (int b = 0; b < N; b++)
+            check(d.fn_a2_moe(d.c, e, d_x + b * D, single + b * H, d_inj + b * 4, 0x40A3B000ULL, 1));
+        for (int n : {5, N}) {
+            auto batch = d.upload(res0.data(), res0.size());
+            check(d.fn_a2_moe(d.c, e, d_x, batch, d_inj, 0x40A3B000ULL, n));
+            printf("Mixed MoE fmt=%d n=%d ", fmt, n);
+            compare_prefill(d, "prefill", batch, single, n * H);
+        }
+        check(hipHostFree(cold_host));
+    }
 }
 void penalty_topk(Device &d) {
     constexpr int V = 248320, K = 20;
@@ -499,6 +619,8 @@ int main() try {
     apply_penalties_vec(d);
     q8_batch(d);
     cold_moe(d);
+    indexed_prefill(d, 2060);
+    indexed_prefill(d, 2044);
     Vec x(8192);
     std::mt19937 rng(42);
     for (auto &v : x)
